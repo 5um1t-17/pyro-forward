@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass, field
+from html import escape
+
+from pyrogram.types import InlineKeyboardMarkup as M
+
+from tgtransfer.bot.icons import button as B
+
+from tgtransfer.transfer.models import RunStatus, TaskSnapshot
+from tgtransfer.utils import format_bytes, format_duration, html_escape, message_link, progress_bar
+
+log = logging.getLogger("tgtransfer.bot.saved_progress")
+
+
+def compact_card(snapshot: TaskSnapshot) -> tuple[str, str]:
+    is_batch = snapshot.workflow == "batch"
+    destination = html_escape(", ".join(snapshot.destinations) or "Saved Messages")
+    processed = snapshot.completed + snapshot.skipped + snapshot.failed + snapshot.filtered
+    lines = []
+    if snapshot.status.terminal:
+        if snapshot.status is RunStatus.CANCELLED:
+            label = "■ Batch cancelled" if is_batch else "■ Transfer cancelled"
+        elif snapshot.status is RunStatus.FAILED or snapshot.failed:
+            label = "✕ Transfer failed" if not snapshot.completed else "! Finished with errors"
+        elif snapshot.completed:
+            label = "✓ Batch Processing Completed!" if is_batch else "✓ File successfully uploaded!"
+        elif snapshot.skipped:
+            label = "No messages saved · skipped"
+        else:
+            label = "No transferable messages found"
+        lines.extend([f"<b>{label}</b>", ""])
+        if is_batch:
+            lines.append(f"✉ Successfully processed <b>{snapshot.completed}</b> messages.")
+            lines.append(f"Messages: {processed} / {snapshot.total}")
+        if snapshot.completed:
+            if snapshot.destinations == ["Saved Messages"] or not snapshot.destinations:
+                lines.append("▣ You can find " + ("them" if is_batch else "it") + " in your <b>Saved Messages</b> folder.")
+            else:
+                lines.append(f"▣ Destination: <b>{destination}</b>")
+        if snapshot.skipped or snapshot.failed:
+            lines.append(f"Skipped: {snapshot.skipped} · Failed: {snapshot.failed}")
+        if snapshot.filtered:
+            lines.append(f"Unavailable/filtered: {snapshot.filtered}")
+        reason = snapshot.error or (snapshot.skipped_items[-1].reason if (snapshot.failed or snapshot.skipped) and snapshot.skipped_items else None)
+        if reason:
+            lines.append(html_escape(reason[:400]))
+        if is_batch:
+            lines.extend(["", "↻ Need another batch? Just send /batch"])
+        return "finished", "\n".join(lines)
+    if snapshot.current_file_name:
+        lines.append(f"<b>Filename:</b> <code>{html_escape(snapshot.current_file_name[:200])}</code>")
+    current_id = snapshot.current_message_id or snapshot.range_start_id
+    link = snapshot.current_link or (message_link(snapshot.source_chat_id, current_id) if current_id else None)
+    if link:
+        lines.append(f'<b>Link:</b> <a href="{escape(link, quote=True)}">{html_escape(link)}</a>')
+    if is_batch:
+        lines.append(f"Messages: {processed} / {snapshot.total} · To: {destination}")
+    status = (snapshot.item_status or "").casefold()
+    if snapshot.paused:
+        lines.extend(["", "Paused"])
+        return "paused", "\n".join(lines)
+    if "floodwait" in status or "cooldown" in status or "reconnect" in status:
+        lines.extend(["", html_escape(snapshot.item_status[:200])])
+        return "waiting", "\n".join(lines)
+    if status.startswith("downloading"):
+        stage, current, total, speed = "Downloading", snapshot.download_current, snapshot.download_total, snapshot.download_speed_bps
+        elapsed = snapshot.download_elapsed_seconds
+    elif status.startswith("upload") or status.startswith("downloaded"):
+        stage = "Uploading"
+        if status.startswith("downloaded"):
+            current, total, speed = 0, snapshot.download_total, 0
+        else:
+            current, total, speed = snapshot.upload_current, snapshot.upload_total, snapshot.upload_speed_bps
+        elapsed = snapshot.upload_elapsed_seconds if not status.startswith("downloaded") else 0
+    elif status in {"transferring", "transferred"}:
+        lines.extend(["", "Sending message…"])
+        return "sending", "\n".join(lines)
+    else:
+        lines.extend(["", "Trying to download…"])
+        return "trying", "\n".join(lines)
+    percent = max(0, min(100, current * 100 / total)) if total else 0
+    icon = "↓" if stage == "Downloading" else "↑"
+    lines.extend(["", f"{icon} <b>{stage} Started…</b>",
+        f"<code>│ {progress_bar(current, total, 12)}</code>", "",
+        "╭────(Progress Bar)──➢",
+        f"├➢ ▤ : {format_bytes(current)} / {format_bytes(total)}",
+        f"├➢ ◴ : {percent:.2f}%",
+        f"├➢ ϟ : {format_bytes(speed)}/s",
+        f"├➢ ◷ : {format_duration(elapsed)} elapsed"])
+    if speed > 0 and current < total:
+        lines.append(f"├➢ ◴ : {format_duration((total - current) / speed)} remaining")
+    lines.append("╰────────────────➢")
+    return stage.casefold(), "\n".join(lines)
+
+
+@dataclass
+class _Card:
+    snapshot: TaskSnapshot
+    message_id: int | None = None
+    text: str = ""
+    stage: str = ""
+    last_edit: float = 0.0
+    terminal: bool = False
+    needs_persist: bool = False
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending: asyncio.Task | None = None
+
+
+class SavedProgressSink:
+    """One independently edited compact card per /dw or /batch run."""
+
+    def __init__(self, sender, repos, *, interval: float = 1.0):
+        self.sender = sender
+        self.repos = repos
+        self.interval = max(0.01, interval)
+        self.engine = None
+        self._cards: dict[str, _Card] = {}
+        self._closed = False
+
+    async def update(self, snapshot: TaskSnapshot) -> None:
+        if self._closed:
+            return
+        card = self._cards.setdefault(snapshot.run_id, _Card(snapshot, snapshot.progress_message_id))
+        if card.terminal:
+            return
+        card.snapshot = snapshot
+        card.terminal = snapshot.status.terminal
+        await self._publish(card)
+
+    async def refresh(self, snapshot: TaskSnapshot) -> None:
+        if self._closed:
+            return
+        card = self._cards.setdefault(snapshot.run_id, _Card(snapshot, snapshot.progress_message_id))
+        if not card.terminal:
+            card.snapshot = snapshot
+            card.terminal = snapshot.status.terminal
+        await self._publish(card, force=True)
+
+    async def final(self, snapshot: TaskSnapshot, _report: str | list[str]) -> None:
+        if self._closed:
+            return
+        card = self._cards.setdefault(snapshot.run_id, _Card(snapshot, snapshot.progress_message_id))
+        card.snapshot = snapshot
+        card.terminal = True
+        await self._publish(card, force=True)
+        if len(self._cards) > 200:
+            for run_id, candidate in list(self._cards.items()):
+                if candidate is not card and candidate.terminal and not candidate.needs_persist and (
+                    candidate.pending is None or candidate.pending.done()
+                ):
+                    self._cards.pop(run_id, None)
+                    if len(self._cards) <= 200:
+                        break
+
+    async def _remember(self, card: _Card) -> None:
+        snapshot = card.snapshot
+        if self.engine:
+            runtime = self.engine.get_runtime(snapshot.run_id)
+            if runtime:
+                runtime.run.progress_message_id = card.message_id
+        try:
+            await self.repos.runs.update(snapshot.run_id, {"progress_message_id": card.message_id})
+            card.needs_persist = False
+        except Exception:
+            log.warning("Could not persist compact card ID; retrying", exc_info=True)
+            self._schedule(card)
+
+    async def _publish(self, card: _Card, *, force: bool = False) -> None:
+        async with card.lock:
+            if card.needs_persist:
+                await self._remember(card)
+            stage, text = compact_card(card.snapshot)
+            if card.text == text:
+                return
+            if not force and stage == card.stage and time.monotonic() - card.last_edit < self.interval:
+                self._schedule(card)
+                return
+            snapshot = card.snapshot
+            keyboard = None if card.terminal else M([[
+                B("Refresh", callback_data=f"saved:refresh:{snapshot.run_id}"),
+                B("Stop", callback_data=f"saved:stop:{snapshot.run_id}"),
+            ]])
+            chat_id = snapshot.report_chat_id or snapshot.user_id
+            edited = card.message_id and await self.sender.edit_message_text(
+                chat_id, card.message_id, text, reply_markup=keyboard)
+            if not edited:
+                message = await self.sender.send_message(chat_id, text, reply_markup=keyboard)
+                if not message:
+                    self._schedule(card)
+                    return
+                old_id = card.message_id
+                card.message_id = message.id
+                card.needs_persist = True
+                await self._remember(card)
+                if old_id and old_id != message.id:
+                    await self.sender.delete_message(chat_id, old_id)
+            card.text, card.stage, card.last_edit = text, stage, time.monotonic()
+            if compact_card(card.snapshot)[1] != text:
+                self._schedule(card)
+
+    def _schedule(self, card: _Card) -> None:
+        if not self._closed and (card.pending is None or card.pending.done()):
+            card.pending = asyncio.create_task(self._retry(card))
+
+    async def _retry(self, card: _Card) -> None:
+        try:
+            await asyncio.sleep(self.interval)
+            card.pending = None
+            await self._publish(card, force=card.terminal)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("Compact transfer card update failed", exc_info=True)
+            card.pending = None
+            self._schedule(card)
+
+    async def shutdown(self) -> None:
+        self._closed = True
+        tasks = [card.pending for card in self._cards.values() if card.pending and not card.pending.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._cards.clear()
+
+
+class TransferProgressRouter:
+    def __init__(self, standard, saved):
+        self.standard = standard
+        self.saved = saved
+
+    def _sink(self, snapshot):
+        return self.saved if snapshot.workflow in {"batch", "dw"} else self.standard
+
+    async def update(self, snapshot):
+        await self._sink(snapshot).update(snapshot)
+
+    async def final(self, snapshot, report):
+        sink = self._sink(snapshot)
+        await sink.final(snapshot, report)
+        if sink is self.saved and (
+            snapshot.failed or any(item.reason.startswith("Failed:") for item in snapshot.skipped_items)
+        ):
+            await self.standard.send_report(snapshot, report)
+
+    async def refresh(self, snapshot):
+        if snapshot.workflow in {"batch", "dw"}:
+            await self.saved.refresh(snapshot)
+
+    async def notice(self, user_id, chat_id, text):
+        await self.standard.notice(user_id, chat_id, text)
+
+    async def shutdown(self):
+        try:
+            await self.standard.shutdown()
+        finally:
+            await self.saved.shutdown()
