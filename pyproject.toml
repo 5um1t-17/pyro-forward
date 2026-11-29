@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tgtransfer"
+version = "1.0.0"
+description = "Telegram transfer bot built on Pyrofork and MongoDB"
+requires-python = ">=3.10"
+dependencies = [
+    "pyrofork==2.3.69",
+    "motor==3.7.1",
+    "aiohttp==3.14.5",
+    "python-dotenv==1.1.1",
+    "tzdata==2025.2",
+    "cryptography==46.0.7",
+    "TgCrypto-pyrofork==1.2.8",
+    "imageio-ffmpeg==0.6.0",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest==8.4.2",
+    "pytest-asyncio==1.4.0",
+    "mongomock-motor==0.0.36",
+    "typing-extensions>=4.12",
+]
+
+[project.scripts]
+tgtransfer = "tgtransfer.app:main"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.setuptools.packages.find]
+include = ["tgtransfer*"]
