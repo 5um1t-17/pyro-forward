@@ -8,6 +8,7 @@ import os
 import threading
 import time
 import uuid
+from datetime import timezone
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
 
@@ -1637,7 +1638,10 @@ class TransferEngine:
             exc.scope, exc.identity, seconds, exc.operation or "transfer"
         )
         counters_wait = max(1, int(seconds))
-        runtime.item_status = f"Telegram transfer rate limit: waiting {counters_wait}s"
+        expires_at = until.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        runtime.item_status = (
+            f"Telegram transfer rate limit: waiting {counters_wait}s; expires {expires_at}"
+        )
         now = time.monotonic()
         if now - runtime.floodwait_notified_at > 30:
             runtime.floodwait_notified_at = now
@@ -1645,17 +1649,17 @@ class TransferEngine:
                 runtime,
                 runtime.user_id,
                 runtime.report_chat_id,
-                f"Telegram FloodWait: pausing this task for about {counters_wait} seconds",
+                f"Telegram FloodWait: pausing this task for about {counters_wait} seconds; "
+                f"expected expiry {expires_at}",
             )
         await self._emit(runtime)
         log.warning(
-            "FloodWait encountered",
-            extra={
-                "run_id": runtime.run.run_id,
-                "scope": exc.scope,
-                "seconds": seconds,
-                "operation": exc.operation or "unknown",
-            },
+            "FloodWait encountered: wait=%ss expires_at=%s scope=%s operation=%s run_id=%s",
+            seconds,
+            until.astimezone(timezone.utc).isoformat(timespec="seconds"),
+            exc.scope,
+            exc.operation or "unknown",
+            runtime.run.run_id,
         )
         await self._countdown_saved_cooldown(
             runtime, exc.scope, exc.identity, until, "Telegram transfer rate limit"
@@ -1692,7 +1696,10 @@ class TransferEngine:
             remaining = max(0.0, (latest_until - utcnow()).total_seconds())
             if remaining <= 0:
                 break
-            runtime.item_status = f"{label}: {math.ceil(remaining)}s remaining"
+            expires_at = latest_until.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            runtime.item_status = (
+                f"{label}: {math.ceil(remaining)}s remaining; expires {expires_at}"
+            )
             await self._emit(runtime)
             await self._interruptible_sleep(min(1.0, remaining), runtime)
         runtime.item_status = "Telegram cooldown elapsed; resuming"

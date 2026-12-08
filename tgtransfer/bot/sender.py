@@ -192,14 +192,30 @@ class SafeBotSender:
     async def _note_floodwait(self, exc: errors.FloodWait) -> None:
         seconds = int(getattr(exc, "value", 1) or 1)
         until = utcnow() + timedelta(seconds=seconds)
-        self.floodwait_until = max(self.floodwait_until, until) if self.floodwait_until else until
         try:
-            await self.repos.floodwaits.set("bot", "bot", seconds, "bot API")
+            persisted_until = await self.repos.floodwaits.set("bot", "bot", seconds, "bot API")
+            if persisted_until > until:
+                until = persisted_until
         except Exception:
             pass
-        log.warning("bot FloodWait", extra={"seconds": seconds})
+        self.floodwait_until = max(self.floodwait_until, until) if self.floodwait_until else until
+        remaining = max(0, int((self.floodwait_until - utcnow()).total_seconds() + 0.999))
+        expires_at = self.floodwait_until.astimezone().isoformat(timespec="seconds")
+        log.warning(
+            "bot FloodWait active: wait=%ss remaining=%ss expires_at=%s",
+            seconds,
+            remaining,
+            expires_at,
+        )
 
     async def recover_cooldown(self) -> None:
         doc = await self.repos.floodwaits.get("bot", "bot")
         if doc and doc.get("until"):
             self.floodwait_until = doc["until"]
+            remaining = max(0, int((self.floodwait_until - utcnow()).total_seconds() + 0.999))
+            expires_at = self.floodwait_until.astimezone().isoformat(timespec="seconds")
+            log.warning(
+                "Recovered active bot FloodWait: remaining=%ss expires_at=%s",
+                remaining,
+                expires_at,
+            )

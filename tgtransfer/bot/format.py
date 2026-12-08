@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import platform
+import math
+from datetime import timezone
 from typing import Any
 
 from tgtransfer.transfer.captions import QUICK_CAPTION_MODES
@@ -15,6 +17,7 @@ from tgtransfer.utils import (
     format_duration,
     html_escape,
     progress_bar,
+    utcnow,
 )
 
 
@@ -437,9 +440,17 @@ def status_text(
         lines += ["", "<b>Rate limits</b>"]
         for cooldown in cooldowns:
             until = cooldown.get("until")
+            remaining = max(0.0, (until - utcnow()).total_seconds()) if until else 0.0
+            expiry = (
+                until.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                if until else "unknown"
+            )
+            label = "Bot API" if cooldown.get("scope") == "bot" else "Linked account"
+            if cooldown.get("scope") != "bot":
+                label += f" {cooldown.get('identity')}"
             lines.append(
-                f"• {esc(cooldown.get('scope'))} {esc(cooldown.get('identity'))}: "
-                f"until {format_dt(until)}"
+                f"• {esc(label)}: expires {expiry} "
+                f"(in {format_duration(math.ceil(remaining))})"
             )
     lines += [
         "",
