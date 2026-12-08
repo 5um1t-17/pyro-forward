@@ -176,3 +176,5 @@
 *.iso
 *.session
 *.session-journal
+*.session
+*.session-journal
