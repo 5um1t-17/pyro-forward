@@ -117,7 +117,9 @@ class Application:
         )
         access = AccessControl(settings, repos)
         accounts = AccountManager(settings, repos, cipher)
-        saved_progress = SavedProgressSink(sender, repos)
+        saved_progress = SavedProgressSink(
+            sender, repos, interval=settings.progress_edit_interval
+        )
         progress_router = TransferProgressRouter(progress, saved_progress)
         engine = TransferEngine(settings, repos, accounts, progress_router)
         saved_progress.engine = engine

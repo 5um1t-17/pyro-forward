@@ -159,7 +159,7 @@ class _Card:
 class SavedProgressSink:
     """One independently edited compact card per /dw or /batch run."""
 
-    def __init__(self, sender, repos, *, interval: float = 1.0):
+    def __init__(self, sender, repos, *, interval: float = 4.0):
         self.sender = sender
         self.repos = repos
         self.interval = max(0.01, interval)
@@ -217,6 +217,9 @@ class SavedProgressSink:
 
     async def _publish(self, card: _Card, *, force: bool = False) -> None:
         async with card.lock:
+            if self.sender.busy:
+                self._schedule(card)
+                return
             if card.needs_persist:
                 await self._remember(card)
             runtime = self.engine.get_runtime(card.snapshot.run_id) if self.engine else None
@@ -225,7 +228,7 @@ class SavedProgressSink:
             stage, text = compact_card(card.snapshot, parallel_items, selected_id)
             if card.text == text:
                 return
-            if not force and stage == card.stage and time.monotonic() - card.last_edit < self.interval:
+            if card.last_edit and time.monotonic() - card.last_edit < self.interval:
                 self._schedule(card)
                 return
             snapshot = card.snapshot
@@ -248,6 +251,9 @@ class SavedProgressSink:
             edited = card.message_id and await self.sender.edit_message_text(
                 chat_id, card.message_id, text, reply_markup=keyboard)
             if not edited:
+                if self.sender.busy:
+                    self._schedule(card)
+                    return
                 message = await self.sender.send_message(chat_id, text, reply_markup=keyboard)
                 if not message:
                     self._schedule(card)
@@ -267,11 +273,12 @@ class SavedProgressSink:
 
     def _schedule(self, card: _Card) -> None:
         if not self._closed and (card.pending is None or card.pending.done()):
-            card.pending = asyncio.create_task(self._retry(card))
+            wait = max(self.interval, self.sender.floodwait_remaining + 0.5)
+            card.pending = asyncio.create_task(self._retry(card, wait))
 
-    async def _retry(self, card: _Card) -> None:
+    async def _retry(self, card: _Card, wait: float) -> None:
         try:
-            await asyncio.sleep(self.interval)
+            await asyncio.sleep(wait)
             card.pending = None
             await self._publish(card, force=card.terminal)
         except asyncio.CancelledError:

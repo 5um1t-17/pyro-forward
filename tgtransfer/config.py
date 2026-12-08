@@ -93,7 +93,7 @@ class Settings:
     default_retry_count: int = 3
     default_delay_seconds: float = 0.0
     max_concurrent_tasks: int = 3
-    progress_edit_interval: float = 5.0
+    progress_edit_interval: float = 4.0
     progress_chat_interval: float = 2.0
     floodwait_margin: float = 2.0
     scheduler_interval: float = 5.0
@@ -163,7 +163,7 @@ class Settings:
             default_retry_count=_env_int(env, "DEFAULT_RETRY_COUNT", 3),
             default_delay_seconds=_env_float(env, "DEFAULT_DELAY_SECONDS", 0.0),
             max_concurrent_tasks=_env_int(env, "MAX_CONCURRENT_TASKS", 3),
-            progress_edit_interval=_env_float(env, "PROGRESS_EDIT_INTERVAL", 5.0),
+            progress_edit_interval=_env_float(env, "PROGRESS_EDIT_INTERVAL", 4.0),
             progress_chat_interval=_env_float(env, "PROGRESS_CHAT_INTERVAL", 2.0),
             floodwait_margin=_env_float(env, "FLOODWAIT_MARGIN", 2.0),
             scheduler_interval=_env_float(env, "SCHEDULER_INTERVAL", 5.0),

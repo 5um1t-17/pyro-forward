@@ -31,6 +31,12 @@ class SafeBotSender:
     def busy(self) -> bool:
         return bool(self.floodwait_until and self.floodwait_until > utcnow())
 
+    @property
+    def floodwait_remaining(self) -> float:
+        if not self.floodwait_until:
+            return 0.0
+        return max(0.0, (self.floodwait_until - utcnow()).total_seconds())
+
     async def send_message(
         self,
         chat_id: int,
@@ -42,7 +48,7 @@ class SafeBotSender:
     ) -> Message | None:
         async with self._lock:
             if not self._may_request_during_flood(allow_during_flood):
-                log.info("bot send suppressed during active FloodWait", extra={"chat_id": chat_id})
+                log.debug("bot send suppressed during active FloodWait", extra={"chat_id": chat_id})
                 return None
             await self._throttle()
             try:
@@ -92,7 +98,7 @@ class SafeBotSender:
     ) -> bool:
         async with self._lock:
             if not self._may_request_during_flood(allow_during_flood):
-                log.info("bot edit suppressed during active FloodWait", extra={"chat_id": chat_id})
+                log.debug("bot edit suppressed during active FloodWait", extra={"chat_id": chat_id})
                 return False
             # Enforce at least 1.5s between edits in the exact same chat
             loop = asyncio.get_running_loop()

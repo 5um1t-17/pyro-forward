@@ -123,6 +123,8 @@ class ProgressSink:
             self._ticker = asyncio.create_task(self._heartbeat())
 
     async def _flush_reports(self) -> None:
+        if self.sender.busy:
+            return
         async with self._report_lock:
             for run_id, pending in list(self._pending_reports.items()):
                 while pending.next_message < len(pending.messages):
@@ -182,6 +184,8 @@ class ProgressSink:
     ) -> None:
         if self._closed and not force:
             return
+        if self.sender.busy:
+            return
         async with self._lock:
             card = self._cards.get(user_id)
             if not card:
@@ -236,16 +240,18 @@ class ProgressSink:
                 card.message_id = None
                 card.last_text = ""
                 return
-            if not force:
-                if time.monotonic() - card.last_edit < self.interval:
-                    return
-                if text == card.last_text:
-                    return
+            if text == card.last_text:
+                return
+            if card.last_edit and time.monotonic() - card.last_edit < self.interval:
+                await self._schedule_card(user_id, card)
+                return
             if card.message_id:
                 ok = await self.sender.edit_message_text(
                     card.chat_id, card.message_id, text, reply_markup=keyboard
                 )
                 if not ok:
+                    if self.sender.busy:
+                        return
                     message = await self.sender.send_message(
                         card.chat_id, text, reply_markup=keyboard
                     )
