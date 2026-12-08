@@ -24,7 +24,10 @@ class PrefetchedDownload:
     started_at: float = 0.0
     finished_at: float = 0.0
     retry_after: datetime | None = None
+    status: str = "queued"
+    error: str | None = None
     _report: Callable | None = None
+    _changed: Callable[[], None] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def progress(self, current: int, total: int) -> None:
@@ -32,6 +35,9 @@ class PrefetchedDownload:
             self.current, self.total = current, total
             if self._report:
                 self._report(current, total)
+            changed = self._changed
+        if changed:
+            changed()
 
     def attach(self, report: Callable) -> tuple[int, int, float, float]:
         with self._lock:
@@ -49,12 +55,14 @@ class DownloadPipeline:
     def __init__(self, messages: Iterable[MessageRef], workers: int,
                  path_for: Callable[[MessageRef], str],
                  download: Callable[[PrefetchedDownload], Awaitable[None]],
-                 cleanup: Callable[[str], None]):
+                 cleanup: Callable[[str], None],
+                 on_change: Callable[[], None] | None = None):
         self.workers = workers
         self._messages = iter(message for message in messages if message.has_media)
         self._path_for = path_for
         self._download = download
         self._cleanup = cleanup
+        self._on_change = on_change
         self._slots = asyncio.Semaphore(workers)
         self._entries: dict[tuple[int, int, int], PrefetchedDownload] = {}
         self._claimed: dict[tuple[int, int, int], PrefetchedDownload] = {}
@@ -74,15 +82,59 @@ class DownloadPipeline:
             if (message.chat_id, message.message_id) in self._retired:
                 continue
             entry = PrefetchedDownload(message, self._path_for(message), total=message.file_size)
+            entry._changed = self._on_change
             self._entries[media_key(message)] = entry
             entry.task = asyncio.create_task(self._run(entry))
+        self._changed()
+
+    def _changed(self) -> None:
+        if self._on_change:
+            self._on_change()
+
+    def items(self) -> list[PrefetchedDownload]:
+        entries = list(self._entries.values()) + list(self._claimed.values())
+        return sorted(entries, key=lambda entry: entry.message.message_id)
+
+    async def skip_message(self, message_id: int) -> bool:
+        matches = [
+            (key, entry)
+            for key, entry in self._entries.items()
+            if entry.message.message_id == message_id
+        ]
+        if not matches:
+            return False
+        entries = []
+        for key, entry in matches:
+            self._entries.pop(key, None)
+            self._retired.add(key[:2])
+            entry.status = "skipped"
+            entries.append(entry)
+        self._changed()
+        await self._dispose(entries)
+        self._fill(self.workers)
+        return True
 
     async def _run(self, entry: PrefetchedDownload) -> None:
-        async with self._slots:
-            try:
+        entry.status = "waiting"
+        self._changed()
+        try:
+            async with self._slots:
+                entry.status = "starting"
+                self._changed()
                 await self._download(entry)
-            finally:
-                entry.finished_at = time.monotonic()
+            entry.status = "ready"
+            if entry.total:
+                entry.current = entry.total
+        except asyncio.CancelledError:
+            entry.status = "skipped" if (entry.message.chat_id, entry.message.message_id) in self._retired else "cancelled"
+            raise
+        except Exception as exc:
+            entry.status = "failed"
+            entry.error = str(exc) or type(exc).__name__
+            raise
+        finally:
+            entry.finished_at = time.monotonic()
+            self._changed()
 
     def take(self, message: MessageRef) -> PrefetchedDownload | None:
         key = media_key(message)
@@ -102,6 +154,8 @@ class DownloadPipeline:
         entries = [entry for key, entry in self._entries.items() if key[:2] in ids]
         for entry in entries:
             self._entries.pop(media_key(entry.message), None)
+            self._retired.add((entry.message.chat_id, entry.message.message_id))
+            entry.status = "skipped"
         await self._dispose(entries)
         self._fill(self.workers)
 

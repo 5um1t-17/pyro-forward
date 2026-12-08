@@ -90,7 +90,7 @@ Never commit `.env`, session keys, bot tokens, login codes, or passwords.
 | `DOWNLOAD_DIR` | Temporary media folder; paths are restricted to this project directory |
 | `FETCH_WINDOW`, `METADATA_CONCURRENCY` | Message-fetch window size and metadata request concurrency |
 | `DOWNLOAD_PARALLEL_MIN`, `DOWNLOAD_PARALLEL_WORKERS` | Download chunk threshold and worker count (default 8, maximum 16) |
-| `DOWNLOAD_PREFETCH_WORKERS` | Background file downloads per transfer (default 5, range 1–5) |
+| `DOWNLOAD_PREFETCH_WORKERS` | Background file downloads per transfer (default 10, range 1–10) |
 | `DOWNLOAD_SPECULATIVE_RETRIES` | Retry a slow in-flight chunk in parallel before it times out (default `false`, avoids duplicate requests) |
 | `DOWNLOAD_STRAGGLER_DELAY`, `DOWNLOAD_RECOVERY_RETRY_DELAY` | Initial/subsequent slow-chunk retry delay in seconds (defaults 8/5; range 1–900) |
 | `UPLOAD_PARALLEL_WORKERS` | Concurrent upload chunks, shared per account (effective cap: 16) |
@@ -169,7 +169,7 @@ Jobs store reusable transfer configuration. From a job's detail screen, you can 
 
 The application is a single long-running worker. Configure one replica and provide the environment values above. Use persistent MongoDB storage for application state. `DOWNLOAD_DIR` and log files need a persistent volume only if you want temporary media or local logs to survive a restart.
 
-The HTTP health service defaults to port `8080`:
+The HTTP health service uses `HEALTH_PORT` when set, then the platform-provided `PORT`, and otherwise defaults to `8080`:
 
 ```text
 /health

@@ -189,7 +189,11 @@ def _reference_progress_card(data: dict[str, Any]) -> str:
     total = int(data.get("total", 0))
     elapsed = float(data.get("elapsed_seconds", 0))
     operation = str(data.get("item_status") or "Preparing transfer")
-    waiting = "floodwait" in operation.lower() or data.get("health") == "floodwait"
+    operation_lower = operation.lower()
+    waiting = (
+        any(token in operation_lower for token in ("floodwait", "rate limit", "cooldown"))
+        or data.get("health") == "floodwait"
+    )
     title = (
         "⏸ <b>Transfer paused</b>" if paused else
         "<b>Transfer progress</b>"

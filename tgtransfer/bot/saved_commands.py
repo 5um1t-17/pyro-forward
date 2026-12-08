@@ -372,12 +372,31 @@ class SavedTransferCommands:
             workflow=workflow, progress_message_id=card)
 
     async def callback(self, user_id: int, chat_id: int, callback, parts: list[str]) -> None:
+        if len(parts) == 3 and parts[1] in {"prev", "next"}:
+            runtime = self.engine.get_runtime(parts[2])
+            if (runtime and runtime.user_id == user_id and runtime.run.workflow in {"batch", "dw"}
+                    and (runtime.run.report_chat_id or runtime.user_id) == chat_id
+                    and callback.message and callback.message.id == runtime.run.progress_message_id):
+                await self.engine.select_parallel_download(
+                    runtime.run.run_id, -1 if parts[1] == "prev" else 1
+                )
+            return
         if len(parts) == 3 and parts[1] == "refresh":
             runtime = self.engine.get_runtime(parts[2])
             if (runtime and runtime.user_id == user_id and runtime.run.workflow in {"batch", "dw"}
                     and (runtime.run.report_chat_id or runtime.user_id) == chat_id
                     and callback.message and callback.message.id == runtime.run.progress_message_id):
                 await self.engine.progress.refresh(self.engine.snapshot(runtime))
+            return
+        if len(parts) == 3 and parts[1] in {"skip", "stop"}:
+            runtime = self.engine.get_runtime(parts[2])
+            if (runtime and runtime.user_id == user_id and runtime.run.workflow in {"batch", "dw"}
+                    and (runtime.run.report_chat_id or runtime.user_id) == chat_id
+                    and callback.message and callback.message.id == runtime.run.progress_message_id):
+                if parts[1] == "skip":
+                    await self.engine.skip_current(runtime.run.run_id)
+                else:
+                    await self.engine.stop(runtime.run.run_id)
             return
         state = self.conversations.get(user_id)
         if (
@@ -469,11 +488,6 @@ class SavedTransferCommands:
                 await self._show(chat_id, state.card_message_id, "Transfer setup cancelled.")
                 self.conversations.clear(user_id)
             return
-        if len(parts) == 3 and parts[1] == "stop":
-            runtime = self.engine.get_runtime(parts[2])
-            if runtime and runtime.user_id == user_id and runtime.run.workflow in {"batch", "dw"}:
-                await self.engine.stop(runtime.run.run_id)
-
     async def _continue_transfer_options(self, user_id: int, chat_id: int, state) -> None:
         settings = await self.repos.settings.get(user_id)
         caption_options = quick_caption_options({

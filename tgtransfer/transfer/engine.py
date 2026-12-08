@@ -83,6 +83,7 @@ class TaskRuntime:
     progress: ProgressSink | None = None
     pause_event: asyncio.Event = field(default_factory=asyncio.Event)
     skip_event: asyncio.Event = field(default_factory=asyncio.Event)
+    skip_message_ids: set[int] = field(default_factory=set)
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
     task_number: int = 1
@@ -116,6 +117,8 @@ class TaskRuntime:
     media_cache: dict[tuple[int, int, int], tuple[str, str | None]] | None = None
     download_paths: set[str] = field(default_factory=set)
     download_pipeline: DownloadPipeline | None = None
+    selected_download_message_id: int | None = None
+    active_operation_message_id: int | None = None
     prefetched_messages: dict[int, MessageRef] = field(default_factory=dict)
     prefetched_files: dict[tuple[int, int, int], str] = field(default_factory=dict)
     external_media_paths: set[str] = field(default_factory=set)
@@ -512,6 +515,21 @@ class TransferEngine:
         workers = self.settings.download_prefetch_workers if runtime.config.options.parallel_transfer else 1
         pipeline = None
         if runtime.config.mode is TransferMode.DOWNLOAD_UPLOAD and workers > 1:
+            loop = asyncio.get_running_loop()
+            notify_lock = threading.Lock()
+            last_notify = 0.0
+
+            def notify_pipeline_change():
+                nonlocal last_notify
+                now = time.monotonic()
+                with notify_lock:
+                    if now - last_notify < 0.75:
+                        return
+                    last_notify = now
+                loop.call_soon_threadsafe(
+                    lambda: asyncio.create_task(self._emit(runtime))
+                )
+
             def cleanup(path):
                 discard = getattr(gateway, "discard_download_state", None)
                 if discard:
@@ -519,7 +537,8 @@ class TransferEngine:
                 self._remove_quietly(path)
             pipeline = DownloadPipeline((message for unit in units for message in unit), workers,
                 lambda message: self._download_path(runtime, message),
-                lambda entry: self._prefetch_download(runtime, gateway, entry), cleanup)
+                lambda entry: self._prefetch_download(runtime, gateway, entry), cleanup,
+                on_change=notify_pipeline_change)
             runtime.download_pipeline = pipeline
             pipeline.start()
         try:
@@ -528,6 +547,15 @@ class TransferEngine:
                     if runtime.stop_event.is_set():
                         raise TaskStopped()
                     await self._wait_if_paused(runtime)
+                    if any(message.message_id in runtime.skip_message_ids for message in unit):
+                        runtime.skip_message_ids.difference_update(
+                            message.message_id for message in unit
+                        )
+                        runtime.skip_event.clear()
+                        if pipeline:
+                            await pipeline.discard(unit)
+                        await self._record_skipped(runtime, unit, "Skipped by user")
+                        continue
                     if runtime.skip_event.is_set():
                         runtime.skip_event.clear()
                         await self._record_skipped(runtime, unit, "Skipped by user")
@@ -549,6 +577,9 @@ class TransferEngine:
                     try:
                         await self.deliver_unit(runtime, gateway, unit)
                     finally:
+                        runtime.skip_message_ids.difference_update(
+                            message.message_id for message in unit
+                        )
                         if progress_task:
                             progress_task.cancel()
                             await asyncio.gather(progress_task, return_exceptions=True)
@@ -589,6 +620,9 @@ class TransferEngine:
         if runtime.stop_event.is_set():
             raise TaskStopped()
         entry.started_at = time.monotonic()
+        entry.status = "downloading"
+        if entry._changed:
+            entry._changed()
         log.info("Background download started: msg=%s workers=%s", entry.message.message_id,
             self.settings.download_prefetch_workers, extra={"run_id": runtime.run.run_id})
         try:
@@ -1028,6 +1062,8 @@ class TransferEngine:
         destination: Destination,
         reply_to: int | None,
     ) -> list[int]:
+        if any(message.message_id in runtime.skip_message_ids for message in unit):
+            raise ItemSkipped("Skipped by user")
         caption_options = runtime.config.options.caption
         captions = [build_caption(message, caption_options) for message in unit]
         captions = [self._validate_caption(result) for result in captions]
@@ -1116,6 +1152,8 @@ class TransferEngine:
                     runtime.media_cache[cache_key] = (path, thumb)
             if runtime.run.status is RunStatus.PAUSED:
                 await self._wait_if_paused(runtime)
+            if any(message.message_id in runtime.skip_message_ids for message in unit):
+                raise ItemSkipped("Skipped by user")
             await self._handle_account_cooldown(runtime, gateway)
             runtime.item_status = "uploading"
             runtime.upload_current = 0
@@ -1558,6 +1596,10 @@ class TransferEngine:
     ) -> Any:
         if runtime.stop_event.is_set():
             raise TaskStopped()
+        previous_operation_message_id = runtime.active_operation_message_id
+        runtime.active_operation_message_id = (
+            runtime.current_message.message_id if runtime.current_message else None
+        )
         if timeout:
             operation = asyncio.create_task(asyncio.wait_for(awaitable, timeout))
         else:
@@ -1587,6 +1629,7 @@ class TransferEngine:
             if not operation.done():
                 operation.cancel()
                 await asyncio.gather(operation, return_exceptions=True)
+            runtime.active_operation_message_id = previous_operation_message_id
 
     async def _handle_floodwait(self, runtime: TaskRuntime, exc: FloodWaitError) -> None:
         seconds = exc.seconds
@@ -1594,7 +1637,7 @@ class TransferEngine:
             exc.scope, exc.identity, seconds, exc.operation or "transfer"
         )
         counters_wait = max(1, int(seconds))
-        runtime.item_status = f"FloodWait: waiting {counters_wait}s"
+        runtime.item_status = f"Telegram transfer rate limit: waiting {counters_wait}s"
         now = time.monotonic()
         if now - runtime.floodwait_notified_at > 30:
             runtime.floodwait_notified_at = now
@@ -1614,7 +1657,10 @@ class TransferEngine:
                 "operation": exc.operation or "unknown",
             },
         )
-        await self._interruptible_sleep(seconds + self.settings.floodwait_margin, runtime)
+        await self._countdown_saved_cooldown(
+            runtime, exc.scope, exc.identity, until, "Telegram transfer rate limit"
+        )
+        await self._interruptible_sleep(self.settings.floodwait_margin, runtime)
         # Cancellation must preserve the cooldown. A concurrent task may also
         # have extended it while this task waited.
         await self.repos.floodwaits.clear(exc.scope, exc.identity, through=until)
@@ -1623,30 +1669,73 @@ class TransferEngine:
             extra={"run_id": runtime.run.run_id, "scope": exc.scope},
         )
 
+    async def _countdown_saved_cooldown(
+        self,
+        runtime: TaskRuntime,
+        scope: str,
+        identity: str,
+        until,
+        label: str,
+    ):
+        """Refresh the transfer card with the live remaining Telegram wait."""
+        latest_until = until
+        next_refresh = 0.0
+        refresh_interval = max(1.0, self.settings.progress_edit_interval)
+        while True:
+            now = time.monotonic()
+            if now >= next_refresh:
+                saved = await self.repos.floodwaits.get(scope, identity)
+                saved_until = saved.get("until") if saved else None
+                if saved_until and saved_until > latest_until:
+                    latest_until = saved_until
+                next_refresh = time.monotonic() + refresh_interval
+            remaining = max(0.0, (latest_until - utcnow()).total_seconds())
+            if remaining <= 0:
+                break
+            runtime.item_status = f"{label}: {math.ceil(remaining)}s remaining"
+            await self._emit(runtime)
+            await self._interruptible_sleep(min(1.0, remaining), runtime)
+        runtime.item_status = "Telegram cooldown elapsed; resuming"
+        await self._emit(runtime)
+        return latest_until
+
     async def _handle_account_cooldown(
         self, runtime: TaskRuntime, gateway: AccountGateway
     ) -> None:
         cooldown = await self.repos.floodwaits.get("user", gateway.account_id)
-        remaining = (
-            max(0.0, (cooldown["until"] - utcnow()).total_seconds())
-            if cooldown and cooldown.get("until") else 0.0
-        )
-        if remaining <= 0:
-            return
-        runtime.item_status = f"account cooldown: {int(remaining)}s remaining"
-        await self._emit(runtime)
-        await self._notice(
-            runtime,
-            runtime.user_id,
-            runtime.report_chat_id,
-            f"The selected account has an active FloodWait. Waiting about {int(remaining)} seconds",
-        )
-        await self._interruptible_sleep(
-            remaining + self.settings.floodwait_margin, runtime
-        )
-        await self.repos.floodwaits.clear(
-            "user", gateway.account_id, through=cooldown["until"]
-        )
+        notified = False
+        while cooldown and cooldown.get("until"):
+            original_until = cooldown["until"]
+            remaining = max(0.0, (original_until - utcnow()).total_seconds())
+            if remaining <= 0:
+                await self.repos.floodwaits.clear(
+                    "user", gateway.account_id, through=original_until
+                )
+                cooldown = await self.repos.floodwaits.get("user", gateway.account_id)
+                continue
+            if not notified:
+                await self._notice(
+                    runtime,
+                    runtime.user_id,
+                    runtime.report_chat_id,
+                    "Telegram rate-limited a transfer request for the selected account. "
+                    "This can be specific to the bot's transfer request, so Telegram may "
+                    "still work normally in the app. The transfer card will count down "
+                    f"the remaining wait (about {math.ceil(remaining)} seconds).",
+                )
+                notified = True
+            await self._countdown_saved_cooldown(
+                runtime,
+                "user",
+                gateway.account_id,
+                original_until,
+                "Telegram transfer cooldown",
+            )
+            await self._interruptible_sleep(self.settings.floodwait_margin, runtime)
+            await self.repos.floodwaits.clear(
+                "user", gateway.account_id, through=original_until
+            )
+            cooldown = await self.repos.floodwaits.get("user", gateway.account_id)
 
     async def _wait_if_paused(self, runtime: TaskRuntime) -> None:
         if runtime.pause_event.is_set():
@@ -1742,9 +1831,97 @@ class TransferEngine:
         runtime = self._runtimes.get(run_id)
         if not runtime or runtime.run.status.terminal:
             return False
+        if runtime.run.workflow in {"batch", "dw"}:
+            items = self.parallel_download_items(runtime)
+            selected_id = runtime.selected_download_message_id
+            available_ids = {item["message"].message_id for item in items}
+            target_id = selected_id if selected_id in available_ids else (
+                runtime.current_message.message_id if runtime.current_message else None
+            )
+            if target_id is not None:
+                current_id = runtime.current_message.message_id if runtime.current_message else None
+                if target_id != current_id:
+                    if not runtime.download_pipeline or not await runtime.download_pipeline.skip_message(target_id):
+                        return False
+                runtime.skip_message_ids.add(target_id)
+                if runtime.active_operation_message_id == target_id:
+                    runtime.skip_event.set()
+                runtime.item_status = f"skipping message {target_id}"
+                await self._emit(runtime)
+                return True
         runtime.skip_event.set()
         runtime.item_status = "skipping current item"
         await self._emit(runtime)
+        return True
+
+    def parallel_download_items(self, runtime: TaskRuntime) -> list[dict[str, Any]]:
+        """Return the bounded lookahead plus the item currently being delivered."""
+        pipeline = runtime.download_pipeline
+        items: list[dict[str, Any]] = []
+        if pipeline:
+            for entry in pipeline.items():
+                items.append({
+                    "message": entry.message,
+                    "status": entry.status,
+                    "current": entry.current,
+                    "total": entry.total or entry.message.file_size,
+                    "error": entry.error,
+                })
+        current = runtime.current_message
+        current_status = (runtime.item_status or "").casefold()
+        active_current = bool(
+            current and current.has_media and any(
+                current_status.startswith(prefix)
+                for prefix in ("fetch", "transf", "download", "upload")
+            )
+        )
+        if active_current and all(
+            item["message"].message_id != current.message_id for item in items
+        ):
+            uploading = current_status.startswith("upload")
+            items.append({
+                "message": current,
+                "status": "uploading" if uploading else "downloading",
+                "current": runtime.upload_current if uploading else runtime.download_current,
+                "total": runtime.upload_total if uploading else (runtime.download_total or current.file_size),
+                "error": None,
+            })
+        items.sort(key=lambda item: item["message"].message_id)
+        available_ids = {item["message"].message_id for item in items}
+        if runtime.selected_download_message_id not in available_ids:
+            current_item = next(
+                (item for item in items if item["message"].message_id == (current.message_id if current else None)),
+                None,
+            )
+            preferred = next(
+                (item for item in items if item["status"] in {"downloading", "uploading"}),
+                None,
+            )
+            selected = current_item if current_item and current_status.startswith("upload") else preferred
+            selected = selected or next((item for item in items if item["status"] == "downloading"), None)
+            selected = selected or (items[0] if items else None)
+            runtime.selected_download_message_id = (
+                selected["message"].message_id if selected else None
+            )
+        return items
+
+    async def select_parallel_download(self, run_id: str, direction: int) -> bool:
+        runtime = self._runtimes.get(run_id)
+        if not runtime or runtime.run.status.terminal or direction not in {-1, 1}:
+            return False
+        items = self.parallel_download_items(runtime)
+        if not items:
+            return False
+        ids = [item["message"].message_id for item in items]
+        try:
+            index = ids.index(runtime.selected_download_message_id)
+        except ValueError:
+            index = -1 if direction > 0 else 0
+        runtime.selected_download_message_id = ids[(index + direction) % len(ids)]
+        if self.progress:
+            await self.progress.refresh(self.snapshot(runtime))
+        else:
+            await self._emit(runtime)
         return True
 
     async def stop(self, run_id: str) -> bool:

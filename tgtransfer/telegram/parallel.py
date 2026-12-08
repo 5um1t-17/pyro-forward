@@ -194,10 +194,19 @@ async def parallel_download(
                 raise
             except CDNDownloadRequired:
                 discard_download_state(client, destination)
-                log.info("Download requires CDN verification; using Pyrofork's parallel CDN path")
-                await _call_progress(progress, 0, file_size)
-                break
+                # CDN fetches require per-request authorization/hash handling
+                # that is not safe to fan out across independent Pyrogram
+                # sessions. Let the gateway use its serialized native path.
+                log.info(
+                    "Download requires CDN verification; handing off to serialized Pyrofork fallback"
+                )
+                raise
             except Exception as exc:
+                if state.completed == 0 and isinstance(
+                    exc, (errors.Timeout, asyncio.TimeoutError, TimeoutError)
+                ):
+                    discard_download_state(client, destination)
+                    raise
                 if not _retryable_download_error(exc):
                     if not isinstance(exc, (errors.FloodWait, errors.FloodPremiumWait, errors.FileReferenceExpired,
                             errors.FileReferenceInvalid, errors.FileReferenceEmpty)):
@@ -252,6 +261,14 @@ async def _download_ranges(
     pooled_files = max(1, int(getattr(_pool, "users", 1))) if _pool else 1
     request_limit = int(getattr(getattr(_pool, "manager", None), "request_limit",
         MAX_PARALLEL_DOWNLOAD_SESSIONS))
+    # Do not cancel a GetFile RPC before Pyrogram's own configured timeout.
+    # Cancelling after the old fixed 10s threshold discarded every in-flight
+    # chunk in environments where Telegram's response latency exceeded 10s,
+    # even when DOWNLOAD_REQUEST_TIMEOUT was configured to 120s (or more).
+    stalled_request_replacement_after = (
+        max(DOWNLOAD_NON_SPECULATIVE_STALL_DELAY, float(_pool.manager.request_timeout))
+        if _pool else DOWNLOAD_NON_SPECULATIVE_STALL_DELAY
+    )
     workers = download_worker_count(file_size, configured_workers,
         pooled_files=pooled_files, request_limit=request_limit)
     try:
@@ -283,7 +300,7 @@ async def _download_ranges(
         "shared_queue" if _pool else "ranges",
         speculative_retries if _pool else "native",
         (f"{straggler_delay:g}s" if speculative_retries
-         else f"replace-after-{DOWNLOAD_NON_SPECULATIVE_STALL_DELAY:g}s") if _pool else "native",
+         else f"replace-after-{stalled_request_replacement_after:g}s") if _pool else "native",
         f"{recovery_retry_delay:g}s" if _pool and speculative_retries else "disabled" if _pool else "native",
         DOWNLOAD_MAX_CHUNK_ATTEMPTS if _pool else "native",
         extra={
@@ -498,7 +515,7 @@ async def _download_ranges(
                                     or attempt.started_at is None):
                                 continue
                             age = now - attempt.started_at
-                            if age >= min(stall_timeout, DOWNLOAD_NON_SPECULATIVE_STALL_DELAY):
+                            if age >= min(stall_timeout, stalled_request_replacement_after):
                                 recover.append((position, attempt, age, False, True, False))
                     for position, attempt, age, failed_request, replace_stalled, media_wait in recover:
                         if replace_stalled:
@@ -516,7 +533,7 @@ async def _download_ranges(
                                 "remaining_chunks=%s",
                                 message_id, position, latest[position].number,
                                 DOWNLOAD_MAX_CHUNK_ATTEMPTS, age,
-                                min(stall_timeout, DOWNLOAD_NON_SPECULATIVE_STALL_DELAY),
+                                min(stall_timeout, stalled_request_replacement_after),
                                 total_chunks - len(state.received),
                             )
                             continue
@@ -578,6 +595,15 @@ async def _download_ranges(
                         try:
                             task.result()
                         except Exception as exc:
+                            # If no chunk from this file has arrived, a timed
+                            # out pooled GetFile request indicates the pool/DC
+                            # path is not answering. Let the gateway switch to
+                            # Pyrofork's native downloader instead of retrying
+                            # every chunk across the same silent pool for minutes.
+                            if state.completed == 0 and isinstance(
+                                exc, (errors.Timeout, asyncio.TimeoutError, TimeoutError)
+                            ):
+                                raise
                             if isinstance(exc, (errors.FloodWait, errors.FloodPremiumWait)):
                                 if attempt.number >= DOWNLOAD_MAX_CHUNK_ATTEMPTS:
                                     # This is a source-media RPC wait, not a

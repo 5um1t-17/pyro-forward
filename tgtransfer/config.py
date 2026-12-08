@@ -103,7 +103,7 @@ class Settings:
     # Chunk downloads from 1 MiB to avoid slow single-connection transfers.
     download_parallel_min_file_size: int = 1 * 1024 * 1024
     download_parallel_workers: int = 8
-    download_prefetch_workers: int = 5
+    download_prefetch_workers: int = 10
     upload_parallel_workers: int = 16
     upload_parallel_connections: int = 4
     chunk_part_size: int = 512 * 1024
@@ -154,7 +154,7 @@ class Settings:
             contact_url=env.get("CONTACT_URL", "https://t.me/").strip() or "https://t.me/",
             log_channel_id=int(log_channel) if log_channel else None,
             health_host=env.get("HEALTH_HOST", "0.0.0.0").strip(),
-            health_port=_env_int(env, "HEALTH_PORT", 8080),
+            health_port=_env_int(env, "HEALTH_PORT", _env_int(env, "PORT", 8080)),
             instance_lock_file=env.get("INSTANCE_LOCK_FILE", "/tmp/tgtransfer.lock").strip(),
             download_dir=_project_path(env.get("DOWNLOAD_DIR", "temp"), DEFAULT_DOWNLOAD_DIR),
             fetch_window=_env_int(env, "FETCH_WINDOW", 100),
@@ -188,7 +188,7 @@ class Settings:
                 "DOWNLOAD_PARALLEL_WORKERS",
                 _env_int(env, "PARALLEL_WORKERS", 8),
             ),
-            download_prefetch_workers=_env_int(env, "DOWNLOAD_PREFETCH_WORKERS", 5),
+            download_prefetch_workers=_env_int(env, "DOWNLOAD_PREFETCH_WORKERS", 10),
             upload_parallel_workers=_env_int(
                 env,
                 "UPLOAD_PARALLEL_WORKERS",
@@ -251,8 +251,8 @@ class Settings:
             raise ConfigError("UPLOAD_PARALLEL_CONNECTIONS must be between 1 and 4")
         if not 1 <= self.download_parallel_workers <= 16:
             raise ConfigError("DOWNLOAD_PARALLEL_WORKERS must be between 1 and 16")
-        if not 1 <= self.download_prefetch_workers <= 5:
-            raise ConfigError("DOWNLOAD_PREFETCH_WORKERS must be between 1 and 5")
+        if not 1 <= self.download_prefetch_workers <= 10:
+            raise ConfigError("DOWNLOAD_PREFETCH_WORKERS must be between 1 and 10")
         if self.chunk_part_size < 4096 or self.chunk_part_size > 4 * 1024 * 1024:
             raise ConfigError("CHUNK_PART_SIZE must be between 4096 and 4194304")
         if not 1 <= self.download_request_timeout <= 900:

@@ -49,6 +49,7 @@ async def parallel_upload(
             next_part = 0
             completed = 0
             last_report = 0.0
+            request_latencies: list[float] = []
 
             async def send_parts(session) -> None:
                 nonlocal next_part, completed, last_report
@@ -77,6 +78,7 @@ async def parallel_upload(
                         wait_for_floodwait = getattr(client, "wait_for_floodwait", None)
                         if wait_for_floodwait:
                             await wait_for_floodwait()
+                        request_started = time.monotonic()
                         try:
                             accepted = await session.invoke(request, sleep_threshold=0)
                         except (errors.FloodWait, errors.FloodPremiumWait) as exc:
@@ -84,6 +86,8 @@ async def parallel_upload(
                             if note_floodwait:
                                 await note_floodwait(getattr(exc, "value", 1) or 1)
                             raise
+                        finally:
+                            request_latencies.append(time.monotonic() - request_started)
                     if not accepted:
                         raise OSError(f"Telegram rejected upload part {part}")
                     completed += len(chunk)
@@ -95,8 +99,22 @@ async def parallel_upload(
                             await result
 
             try:
-                tasks = [asyncio.create_task(session.start()) for session in sessions]
-                await asyncio.gather(*tasks)
+                async def start_session(session) -> float:
+                    connection_started = time.monotonic()
+                    await session.start()
+                    return time.monotonic() - connection_started
+
+                tasks = [asyncio.create_task(start_session(session)) for session in sessions]
+                connection_times = await asyncio.gather(*tasks)
+                connection_elapsed = max(connection_times, default=0.0)
+                log.info(
+                    "Upload connections ready: dc=%s connections=%s startup=%.2fs session_avg=%.2fs session_max=%.2fs",
+                    dc_id,
+                    connection_count,
+                    connection_elapsed,
+                    sum(connection_times) / max(1, len(connection_times)),
+                    max(connection_times, default=0.0),
+                )
                 log.info(
                     "Chunk upload started: bytes=%s workers=%s connections=%s parts=%s",
                     size, worker_count, connection_count, parts,
@@ -115,6 +133,20 @@ async def parallel_upload(
                         await result
                 elapsed = max(0.001, time.monotonic() - transfer_started)
                 total_elapsed = max(0.001, time.monotonic() - started_at)
+                if request_latencies:
+                    sorted_latencies = sorted(request_latencies)
+                    p95_index = max(0, min(
+                        len(sorted_latencies) - 1,
+                        int(len(sorted_latencies) * 0.95),
+                    ))
+                    log.info(
+                        "Upload RPC latency: dc=%s requests=%s avg=%.3fs p95=%.3fs max=%.3fs",
+                        dc_id,
+                        len(sorted_latencies),
+                        sum(sorted_latencies) / len(sorted_latencies),
+                        sorted_latencies[p95_index],
+                        sorted_latencies[-1],
+                    )
                 log.info(
                     "Chunk upload complete: bytes=%s connections=%s duration=%.2fs average=%.2f MiB/s setup=%.2fs total_duration=%.2fs total_average=%.2f MiB/s",
                     size, connection_count, elapsed, size / elapsed / (1024 * 1024),

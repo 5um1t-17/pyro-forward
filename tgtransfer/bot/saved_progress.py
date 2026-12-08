@@ -16,7 +16,11 @@ from tgtransfer.utils import format_bytes, format_duration, html_escape, message
 log = logging.getLogger("tgtransfer.bot.saved_progress")
 
 
-def compact_card(snapshot: TaskSnapshot) -> tuple[str, str]:
+def compact_card(
+    snapshot: TaskSnapshot,
+    parallel_items: list[dict] | None = None,
+    selected_message_id: int | None = None,
+) -> tuple[str, str]:
     is_batch = snapshot.workflow == "batch"
     destination = html_escape(", ".join(snapshot.destinations) or "Saved Messages")
     processed = snapshot.completed + snapshot.skipped + snapshot.failed + snapshot.filtered
@@ -59,10 +63,52 @@ def compact_card(snapshot: TaskSnapshot) -> tuple[str, str]:
         lines.append(f'<b>Link:</b> <a href="{escape(link, quote=True)}">{html_escape(link)}</a>')
     if is_batch:
         lines.append(f"Messages: {processed} / {snapshot.total} · To: {destination}")
+        if parallel_items:
+            selected_index = next(
+                (index for index, item in enumerate(parallel_items)
+                 if item["message"].message_id == selected_message_id),
+                0,
+            )
+            item = parallel_items[selected_index]
+            message = item["message"]
+            item_status = item["status"]
+            if item_status == "waiting":
+                item_label = "Waiting for a download slot"
+            elif item_status == "starting":
+                item_label = "Starting download"
+            elif item_status == "ready":
+                item_label = "Ready for its turn"
+            elif item_status == "failed":
+                item_label = "Download failed"
+            elif item_status == "uploading":
+                item_label = "Uploading"
+            elif item_status == "downloading":
+                item_label = "Downloading"
+            else:
+                item_label = item_status.replace("_", " ").title()
+            item_total = item["total"] or message.file_size
+            item_current = min(item["current"], item_total) if item_total else item["current"]
+            item_percent = max(0, min(100, item_current * 100 / item_total)) if item_total else 0
+            item_name = message.file_name or f"{getattr(message.kind, 'value', 'media')} · message {message.message_id}"
+            item_link = message.link or message_link(snapshot.source_chat_id, message.message_id)
+            lines.extend([
+                "",
+                f"<b>Parallel download {selected_index + 1}/{len(parallel_items)}</b>",
+                f"File: <code>{html_escape(item_name[:160])}</code>",
+                f"Message: <a href=\"{escape(item_link, quote=True)}\">{message.message_id}</a> · {item_label}",
+                f"<code>{progress_bar(item_current, item_total, 12)}</code> · {item_percent:.1f}%",
+            ])
+            if item_total:
+                lines.append(f"{format_bytes(item_current)} / {format_bytes(item_total)}")
+            if item.get("error"):
+                lines.append(f"<i>{html_escape(item['error'][:160])}</i>")
     status = (snapshot.item_status or "").casefold()
     if snapshot.paused:
         lines.extend(["", "Paused"])
         return "paused", "\n".join(lines)
+    if status.startswith("skipping"):
+        lines.extend(["", "⏭ <b>Skipping current message…</b>"])
+        return "skipping", "\n".join(lines)
     if "floodwait" in status or "cooldown" in status or "reconnect" in status:
         lines.extend(["", html_escape(snapshot.item_status[:200])])
         return "waiting", "\n".join(lines)
@@ -173,17 +219,31 @@ class SavedProgressSink:
         async with card.lock:
             if card.needs_persist:
                 await self._remember(card)
-            stage, text = compact_card(card.snapshot)
+            runtime = self.engine.get_runtime(card.snapshot.run_id) if self.engine else None
+            parallel_items = self.engine.parallel_download_items(runtime) if runtime else []
+            selected_id = runtime.selected_download_message_id if runtime else None
+            stage, text = compact_card(card.snapshot, parallel_items, selected_id)
             if card.text == text:
                 return
             if not force and stage == card.stage and time.monotonic() - card.last_edit < self.interval:
                 self._schedule(card)
                 return
             snapshot = card.snapshot
-            keyboard = None if card.terminal else M([[
-                B("Refresh", callback_data=f"saved:refresh:{snapshot.run_id}"),
-                B("Stop", callback_data=f"saved:stop:{snapshot.run_id}"),
-            ]])
+            keyboard_rows = []
+            if parallel_items and not card.terminal:
+                keyboard_rows.append([
+                    B("←", callback_data=f"saved:prev:{snapshot.run_id}"),
+                    B("→", callback_data=f"saved:next:{snapshot.run_id}"),
+                ])
+            if not card.terminal:
+                keyboard_rows.extend([
+                    [
+                        B("Skip current ⏭", callback_data=f"saved:skip:{snapshot.run_id}"),
+                        B("Refresh ↻", callback_data=f"saved:refresh:{snapshot.run_id}"),
+                    ],
+                    [B("Stop ■", callback_data=f"saved:stop:{snapshot.run_id}")],
+                ])
+            keyboard = M(keyboard_rows) if keyboard_rows else None
             chat_id = snapshot.report_chat_id or snapshot.user_id
             edited = card.message_id and await self.sender.edit_message_text(
                 chat_id, card.message_id, text, reply_markup=keyboard)
@@ -199,7 +259,10 @@ class SavedProgressSink:
                 if old_id and old_id != message.id:
                     await self.sender.delete_message(chat_id, old_id)
             card.text, card.stage, card.last_edit = text, stage, time.monotonic()
-            if compact_card(card.snapshot)[1] != text:
+            runtime = self.engine.get_runtime(card.snapshot.run_id) if self.engine else None
+            latest_items = self.engine.parallel_download_items(runtime) if runtime else []
+            latest_selected = runtime.selected_download_message_id if runtime else None
+            if compact_card(card.snapshot, latest_items, latest_selected)[1] != text:
                 self._schedule(card)
 
     def _schedule(self, card: _Card) -> None:

@@ -27,6 +27,7 @@ from tgtransfer.logging_setup import setup_logging
 from tgtransfer.scheduler.service import SchedulerService
 from tgtransfer.telegram.manager import AccountManager
 from tgtransfer.telegram.pyrogram_compat import install_pyrofork_messages_topics_compat
+from tgtransfer.telegram.session_recovery import install_serialized_session_restarts
 from tgtransfer.transfer.engine import TransferEngine
 from tgtransfer.utils import utcnow
 
@@ -85,6 +86,7 @@ class Application:
                 self._lock.release()
 
     async def _start(self) -> None:
+        install_serialized_session_restarts()
         install_pyrofork_messages_topics_compat()
         settings = self.settings
         os.makedirs(settings.download_dir, exist_ok=True)

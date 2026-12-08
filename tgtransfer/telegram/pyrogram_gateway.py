@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import shutil
+import struct
 import time
 from typing import Any
 
 import pyrogram
 from pyrogram import enums, errors
 from pyrogram import raw as pyro_raw, utils
+from pyrogram.file_id import FileId
 from pyrogram.errors import RPCError
 from pyrogram.types import InputMediaAnimation, InputMediaAudio, InputMediaDocument, InputMediaPhoto, InputMediaVideo, Message
 
@@ -24,6 +27,7 @@ from tgtransfer.telegram.gateway import (
     TransientError,
 )
 from tgtransfer.telegram.parallel import ParallelUnavailable, discard_download_state, parallel_download, partial_download_bytes
+from tgtransfer.telegram.download_sessions import CDNDownloadRequired
 from tgtransfer.telegram.thumbnails import is_blank_thumbnail, render_best_thumbnail, render_thumbnail
 from tgtransfer.transfer.captions import CaptionResult
 from tgtransfer.transfer.models import MediaKind, MessageRef
@@ -62,8 +66,6 @@ TRANSIENT_ERRORS = (
 def classify_media(message: Message) -> MediaKind:
     if message.service is not None:
         return MediaKind.NONE
-    if message.animation:
-        return MediaKind.ANIMATION
     if message.video:
         # Telegram's typed video field is authoritative. Some sources attach
         # a .gif filename or a stale image/gif MIME type to an MP4 video; that
@@ -71,6 +73,17 @@ def classify_media(message: Message) -> MediaKind:
         return MediaKind.VIDEO
     if message.video_note:
         return MediaKind.VIDEO_NOTE
+    if message.animation:
+        animation_name = (getattr(message.animation, "file_name", "") or "").casefold()
+        animation_mime = (getattr(message.animation, "mime_type", "") or "").casefold()
+        if animation_name.endswith(".gif") or animation_mime == "image/gif":
+            return MediaKind.ANIMATION
+        if animation_name.endswith(".mp4") or animation_mime == "video/mp4":
+            # Telegram/Pyrofork can expose silent MP4 uploads through the
+            # animation field. Keep actual GIF files as animations; route MP4
+            # payloads through the video filter and video sender.
+            return MediaKind.VIDEO
+        return MediaKind.ANIMATION
     if message.document:
         doc = message.document
         if (getattr(doc, "file_name", "") or "").casefold().endswith(".gif") or getattr(doc, "mime_type", "") == "image/gif":
@@ -91,19 +104,117 @@ def classify_media(message: Message) -> MediaKind:
 
 def media_object(message: Message) -> Any:
     for attribute in (
+        "video",
+        "video_note",
         "animation",
         "photo",
-        "video",
         "document",
         "audio",
         "voice",
-        "video_note",
         "sticker",
     ):
         value = getattr(message, attribute, None)
         if value:
             return value
     return None
+
+
+def _is_gif_payload(path: str) -> bool:
+    try:
+        with open(path, "rb") as stream:
+            return stream.read(6).startswith((b"GIF87a", b"GIF89a"))
+    except OSError:
+        return False
+
+
+def _mp4_has_audio_track(path: str) -> bool | None:
+    """Read MP4 track metadata directly, without relying on MediaInfo binaries."""
+    try:
+        file_size = os.path.getsize(path)
+        with open(path, "rb") as stream:
+            def boxes(start: int, end: int):
+                offset = start
+                while offset + 8 <= end:
+                    stream.seek(offset)
+                    header = stream.read(8)
+                    if len(header) != 8:
+                        return
+                    box_size, box_type = struct.unpack(">I4s", header)
+                    header_size = 8
+                    if box_size == 1:
+                        extended = stream.read(8)
+                        if len(extended) != 8:
+                            return
+                        box_size = struct.unpack(">Q", extended)[0]
+                        header_size = 16
+                    elif box_size == 0:
+                        box_size = end - offset
+                    if box_size < header_size or offset + box_size > end:
+                        return
+                    payload = offset + header_size
+                    box_end = offset + box_size
+                    yield box_type, payload, box_end
+                    offset = box_end
+
+            for box_type, payload, box_end in boxes(0, file_size):
+                if box_type != b"moov":
+                    continue
+                has_video_track = False
+                for track_type, track_payload, track_end in boxes(payload, box_end):
+                    if track_type != b"trak":
+                        continue
+                    for media_type, media_payload, media_end in boxes(track_payload, track_end):
+                        if media_type != b"mdia":
+                            continue
+                        for child_type, child_payload, _ in boxes(media_payload, media_end):
+                            if child_type != b"hdlr":
+                                continue
+                            # hdlr: version/flags (4), pre_defined (4), handler_type (4)
+                            stream.seek(child_payload + 8)
+                            handler = stream.read(4)
+                            if handler == b"soun":
+                                return True
+                            if handler == b"vide":
+                                has_video_track = True
+                return False if has_video_track else None
+    except (OSError, ValueError, struct.error):
+        return None
+    return None
+
+
+async def _video_has_audio(path: str) -> bool | None:
+    return await asyncio.to_thread(_mp4_has_audio_track, path)
+
+
+def _upload_media_kind(message: MessageRef, path: str | None = None) -> MediaKind:
+    """Preserve GIF bytes; treat silent MP4s exposed as animations as videos."""
+    raw = message.raw
+    if raw is not None:
+        if getattr(raw, "video", None):
+            return MediaKind.VIDEO
+        if getattr(raw, "video_note", None):
+            return MediaKind.VIDEO_NOTE
+        if getattr(raw, "animation", None):
+            if path and os.path.isfile(path) and not _is_gif_payload(path):
+                return MediaKind.VIDEO
+            return MediaKind.ANIMATION
+    if message.kind is MediaKind.ANIMATION and path and os.path.isfile(path):
+        return MediaKind.ANIMATION if _is_gif_payload(path) else MediaKind.VIDEO
+    return message.kind
+
+
+def _video_upload_path(path: str) -> tuple[str, str | None]:
+    """Give mislabeled MP4 payloads an .mp4 path so Pyrogram uses video/mp4."""
+    if os.path.splitext(path)[1].casefold() != ".gif" or _is_gif_payload(path):
+        return path, None
+    alias = f"{path}.as_video.mp4"
+    try:
+        if os.path.exists(alias):
+            os.remove(alias)
+        os.link(path, alias)
+    except OSError:
+        shutil.copyfile(path, alias)
+    return alias, alias
 
 
 def to_message_ref(message: Message, *, fallback_chat_id: int | None = None) -> MessageRef:
@@ -722,18 +833,62 @@ class PyrogramGateway:
 
         The custom parallel downloader already shares one authorized media
         pool. Small files and CDN fallbacks use Pyrofork directly, where
-        simultaneous calls can race auth.ImportAuthorization.
+        simultaneous calls can race auth.ImportAuthorization. Share the
+        download manager's authorization lock too, so native CDN fallback
+        cannot race the parallel pool while both authorize the same DC.
         """
-        async def download():
+        async def download(progress_callback=progress):
             kwargs = {"file_name": path}
-            if progress is not None:
-                kwargs["progress"] = progress
+            if progress_callback is not None:
+                kwargs["progress"] = progress_callback
             return await self.client.download_media(source, **kwargs)
 
-        lock = getattr(self.client, "native_download_lock", None)
-        if lock is None:
+        native_lock = getattr(self.client, "native_download_lock", None)
+        if native_lock is None:
             return await download()
-        async with lock:
+
+        async with native_lock:
+            file_id = source if isinstance(source, str) else getattr(media_object(source), "file_id", None)
+            try:
+                file_dc = FileId.decode(file_id).dc_id if file_id else None
+                home_dc = await self.client.storage.dc_id() if file_dc is not None else None
+            except Exception:
+                file_dc = home_dc = None
+            manager = getattr(self.client, "download_sessions", None)
+            auth_lock = getattr(manager, "authorization_lock", None)
+            if auth_lock is not None and file_dc is not None and file_dc != home_dc:
+                await auth_lock.acquire()
+                lock_held = True
+
+                def release_authorization_lock():
+                    nonlocal lock_held
+                    if lock_held:
+                        lock_held = False
+                        auth_lock.release()
+
+                async def native_progress(current, total, *args):
+                    # Reaching the first progress callback means Pyrofork has
+                    # completed the foreign-DC auth import and fetched a chunk.
+                    release_authorization_lock()
+                    if progress is not None:
+                        result = progress(current, total, *args)
+                        if inspect.isawaitable(result):
+                            await result
+
+                async def release_if_stalled():
+                    # Do not let a stalled native GetFile hold up every other
+                    # foreign-DC pool indefinitely. Normal auth completes well
+                    # before this bounded guard.
+                    await asyncio.sleep(25)
+                    release_authorization_lock()
+
+                guard = asyncio.create_task(release_if_stalled())
+                try:
+                    return await download(native_progress)
+                finally:
+                    guard.cancel()
+                    await asyncio.gather(guard, return_exceptions=True)
+                    release_authorization_lock()
             return await download()
 
     async def download_media(
@@ -771,13 +926,53 @@ class PyrogramGateway:
                     progress=progress,
                     message_id=message.message_id,
                 )
+            except CDNDownloadRequired:
+                log.info(
+                    "Using serialized native CDN download: msg=%s",
+                    message.message_id,
+                )
+                try:
+                    result = await self._native_download_media(
+                        raw, path, progress=progress
+                    )
+                except Exception as exc:
+                    self._raise_translated(exc, operation="CDN media download")
+                    raise
+                finalized = self._finalize_media_download(result, path)
+                if not finalized:
+                    raise TransientError("Pyrogram returned no downloaded file")
+                return finalized
             except ParallelUnavailable as exc:
-                # Keep the selected transfer architecture consistent: a
-                # failed parallel attempt is retried by the transfer engine,
-                # never silently downgraded to a slower sequential download.
                 raise TransientError(
                     f"Parallel download could not start: {exc}"
                 ) from exc
+            except (errors.Timeout, asyncio.TimeoutError, TimeoutError) as exc:
+                # If the pooled GetFile path returned no bytes before its RPC
+                # timeout, try Pyrofork's native media session once. It uses
+                # the account's standard download implementation and can
+                # recover when a custom pooled media connection is unresponsive.
+                log.warning(
+                    "Parallel download timed out before receiving data; falling back to native download: msg=%s",
+                    message.message_id,
+                )
+                self.discard_download_state(path)
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                try:
+                    result = await self._native_download_media(
+                        raw, path, progress=progress
+                    )
+                except Exception as fallback_exc:
+                    self._raise_translated(
+                        fallback_exc, operation="native fallback after parallel timeout"
+                    )
+                    raise
+                finalized = self._finalize_media_download(result, path)
+                if not finalized:
+                    raise TransientError("Native fallback returned no downloaded file") from exc
+                return finalized
             except Exception as exc:
                 self._raise_translated(exc)
                 raise
@@ -793,11 +988,26 @@ class PyrogramGateway:
             raise TransientError("Pyrogram returned no downloaded file")
         return finalized
 
-    async def _download_thumbnail_image(self, file_id: str, path: str) -> str | None:
+    async def _download_thumbnail_image(
+        self, file_id: str, path: str, file_size: int | None = None
+    ) -> str | None:
         path = self._confine_media_path(path)
         candidate = f"{path}.source"
         try:
-            result = await self._native_download_media(file_id, candidate)
+            if file_size and file_size > 0:
+                # Reuse the shared, per-DC download sessions for thumbnails.
+                # Pyrofork's native path exports a fresh authorization for each
+                # thumbnail and can trigger long auth.ExportAuthorization waits.
+                result = await parallel_download(
+                    self.client,
+                    file_id,
+                    file_size,
+                    candidate,
+                    workers=min(4, self.settings.download_parallel_workers),
+                    stall_timeout=self.settings.chunk_stall_timeout,
+                )
+            else:
+                result = await self._native_download_media(file_id, candidate)
             downloaded = self._finalize_media_download(result, candidate)
             if downloaded:
                 thumbnail = await render_thumbnail(downloaded, path)
@@ -805,6 +1015,16 @@ class PyrogramGateway:
                     log.warning("Rejected blank source thumbnail; random-frame fallback will be used")
                     return None
                 return thumbnail
+        except CDNDownloadRequired:
+            # Don't start another native auth export just to retrieve a tiny
+            # thumbnail. The caller can generate a frame from the local video.
+            log.info("Source thumbnail requires CDN authorization; using generated thumbnail fallback")
+        except (errors.FloodWait, errors.FloodPremiumWait) as exc:
+            wait = int(getattr(exc, "value", 0) or 0)
+            log.warning(
+                "Source thumbnail download rate limited; using generated fallback (wait=%ss)",
+                wait,
+            )
         except Exception:
             log.warning("Source thumbnail could not be prepared; trying fallback", exc_info=True)
         finally:
@@ -820,7 +1040,9 @@ class PyrogramGateway:
         file_id = getattr(cover, "file_id", None)
         if not file_id:
             return None
-        return await self._download_thumbnail_image(file_id, path)
+        return await self._download_thumbnail_image(
+            file_id, path, getattr(cover, "file_size", None)
+        )
 
     async def download_thumbnail(self, message: MessageRef, path: str) -> str | None:
         media = media_object(message.raw)
@@ -828,7 +1050,9 @@ class PyrogramGateway:
         usable = [thumb for thumb in thumbs if getattr(thumb, "file_id", None)]
         usable.sort(key=lambda thumb: (getattr(thumb, "width", 0) or 0) * (getattr(thumb, "height", 0) or 0))
         for thumb in reversed(usable):
-            result = await self._download_thumbnail_image(thumb.file_id, path)
+            result = await self._download_thumbnail_image(
+                thumb.file_id, path, getattr(thumb, "file_size", None)
+            )
             if result:
                 return result
         return None
@@ -851,6 +1075,109 @@ class PyrogramGateway:
             log.info("Generated sharpest sampled-frame thumbnail")
         return result
 
+    async def _send_typed_video(
+        self,
+        dest_chat_id: int,
+        path: str,
+        *,
+        file_name: str,
+        duration: int,
+        width: int,
+        height: int,
+        caption: CaptionResult,
+        thumb_path: str | None,
+        reply_to_message_id: int | None,
+        progress: Any,
+        has_audio: bool | None,
+    ) -> Message | None:
+        """Upload a source video with Telegram's silent-video override.
+
+        The nosound_video upload flag explicitly tells Telegram to keep silent
+        video payloads as videos instead of adding DocumentAttributeAnimated.
+        """
+        peer = await self.client.resolve_peer(dest_chat_id)
+        uploaded_thumb = None
+        if thumb_path and os.path.isfile(thumb_path):
+            thumb_size = os.path.getsize(thumb_path)
+            if 0 < thumb_size < 200 * 1024:
+                uploaded_thumb = await self.client.save_file(thumb_path)
+            else:
+                log.warning(
+                    "Skipping invalid thumbnail for source video: %s bytes",
+                    thumb_size,
+                )
+
+        uploaded = await self.client.save_file(path, progress=progress)
+        media = pyro_raw.types.InputMediaUploadedDocument(
+            file=uploaded,
+            thumb=uploaded_thumb,
+            mime_type="video/mp4",
+            # Apply to every source video so unknown/no-audio metadata cannot
+            # make Telegram infer an animation. For videos with audio Telegram
+            # still stores the original audio tracks as part of the file.
+            nosound_video=True,
+            attributes=[
+                pyro_raw.types.DocumentAttributeVideo(
+                    supports_streaming=True,
+                    duration=duration,
+                    w=width,
+                    h=height,
+                    nosound=True if has_audio is False else None,
+                ),
+                pyro_raw.types.DocumentAttributeFilename(file_name=file_name),
+            ],
+        )
+        reply_to = await utils.get_reply_to(
+            client=self.client,
+            chat_id=dest_chat_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+        caption_entities = await utils.parse_text_entities(
+            self.client,
+            caption.text or "",
+            enums.ParseMode.HTML if caption.parse_mode == "html" else None,
+            caption.entities,
+        )
+
+        while True:
+            try:
+                response = await self.client.invoke(
+                    pyro_raw.functions.messages.SendMedia(
+                        peer=peer,
+                        media=media,
+                        reply_to=reply_to,
+                        random_id=self.client.rnd_id(),
+                        **caption_entities,
+                    )
+                )
+            except errors.FilePartMissing as exc:
+                await self.client.save_file(
+                    path, file_id=uploaded.id, file_part=exc.value
+                )
+            else:
+                break
+
+        for update in response.updates:
+            if isinstance(
+                update,
+                (
+                    pyro_raw.types.UpdateNewMessage,
+                    pyro_raw.types.UpdateNewChannelMessage,
+                    pyro_raw.types.UpdateNewScheduledMessage,
+                    pyro_raw.types.UpdateBotNewBusinessMessage,
+                ),
+            ):
+                return await Message._parse(
+                    self.client,
+                    update.message,
+                    {item.id: item for item in response.users},
+                    {item.id: item for item in response.chats},
+                    is_scheduled=isinstance(
+                        update, pyro_raw.types.UpdateNewScheduledMessage
+                    ),
+                )
+        return None
+
     async def upload_media(
         self,
         dest_chat_id: int,
@@ -871,22 +1198,14 @@ class PyrogramGateway:
             "progress": progress,
         }
         raw = message.raw
+        media_kind = _upload_media_kind(message, path)
         try:
             # Only a Telegram animation/document that is actually a GIF should
             # be sent via send_animation. File suffixes and MIME metadata on a
             # typed video are not reliable and can silently change its type.
-            is_gif = message.kind is MediaKind.ANIMATION
-            if is_gif and os.path.isfile(path) and os.path.getsize(path) >= 6:
-                try:
-                    with open(path, "rb") as f:
-                        header = f.read(6)
-                        # Telegram animations are often silent MP4s. Keep
-                        # those as animations only when the source was typed
-                        # as one; an MP4 classified as video never enters here.
-                        if header.startswith((b"GIF87a", b"GIF89a")):
-                            is_gif = True
-                except OSError:
-                    pass
+            is_gif = media_kind is MediaKind.ANIMATION and (
+                not os.path.isfile(path) or _is_gif_payload(path)
+            )
 
             if is_gif:
                 animation = getattr(raw, "animation", None) or getattr(raw, "document", None) or getattr(raw, "video", None)
@@ -902,26 +1221,56 @@ class PyrogramGateway:
                     file_name=file_name,
                     **common,
                 )
-            elif message.kind is MediaKind.PHOTO:
+            elif media_kind is MediaKind.PHOTO:
                 result = await self.client.send_photo(dest_chat_id, path, **common)
-            elif message.kind is MediaKind.VIDEO:
-                video = getattr(raw, "video", None)
+            elif media_kind is MediaKind.VIDEO:
+                video = getattr(raw, "video", None) or getattr(raw, "animation", None)
                 video_file_name = message.file_name
                 if video_file_name and video_file_name.casefold().endswith(".gif"):
                     video_file_name = f"{os.path.splitext(video_file_name)[0]}.mp4"
-                result = await self.client.send_video(
-                    dest_chat_id,
-                    path,
-                    duration=getattr(video, "duration", 0) or 0,
-                    width=getattr(video, "width", 0) or 0,
-                    height=getattr(video, "height", 0) or 0,
-                    supports_streaming=True,
-                    file_name=video_file_name,
-                    thumb=thumb_path,
-                    cover=thumb_path,
-                    **common,
+                video_path, cleanup_video_path = _video_upload_path(path)
+                log.info(
+                    "uploading source video via typed video document: msg=%s file=%s",
+                    message.message_id,
+                    os.path.basename(video_path),
                 )
-            elif message.kind is MediaKind.AUDIO:
+                try:
+                    has_audio = await _video_has_audio(video_path)
+                    if has_audio is False:
+                        log.info(
+                            "marking silent source video in Telegram attributes: msg=%s",
+                            message.message_id,
+                        )
+                    result = await self._send_typed_video(
+                        dest_chat_id,
+                        video_path,
+                        file_name=video_file_name or os.path.basename(video_path),
+                        duration=getattr(video, "duration", 0) or 0,
+                        width=getattr(video, "width", 0) or 0,
+                        height=getattr(video, "height", 0) or 0,
+                        caption=caption,
+                        thumb_path=thumb_path,
+                        reply_to_message_id=reply_to_message_id,
+                        progress=progress,
+                        has_audio=has_audio,
+                    )
+                finally:
+                    if cleanup_video_path:
+                        try:
+                            os.remove(cleanup_video_path)
+                        except FileNotFoundError:
+                            pass
+                returned_type = (
+                    "animation" if getattr(result, "animation", None)
+                    else "video" if getattr(result, "video", None)
+                    else "other"
+                )
+                log.info(
+                    "source video upload response: msg=%s telegram_type=%s",
+                    message.message_id,
+                    returned_type,
+                )
+            elif media_kind is MediaKind.AUDIO:
                 audio = getattr(raw, "audio", None)
                 result = await self.client.send_audio(
                     dest_chat_id,
@@ -933,7 +1282,7 @@ class PyrogramGateway:
                     thumb=thumb_path,
                     **common,
                 )
-            elif message.kind is MediaKind.VOICE:
+            elif media_kind is MediaKind.VOICE:
                 voice = getattr(raw, "voice", None)
                 result = await self.client.send_voice(
                     dest_chat_id,
@@ -941,7 +1290,7 @@ class PyrogramGateway:
                     duration=getattr(voice, "duration", 0) or 0,
                     **common,
                 )
-            elif message.kind is MediaKind.VIDEO_NOTE:
+            elif media_kind is MediaKind.VIDEO_NOTE:
                 note = getattr(raw, "video_note", None)
                 result = await self.client.send_video_note(
                     dest_chat_id,
@@ -951,7 +1300,7 @@ class PyrogramGateway:
                     thumb=thumb_path,
                     progress=progress,
                 )
-            elif message.kind is MediaKind.STICKER:
+            elif media_kind is MediaKind.STICKER:
                 result = await self.client.send_sticker(
                     dest_chat_id, path, progress=progress
                 )
@@ -986,7 +1335,13 @@ class PyrogramGateway:
             raise PermanentError("Album upload path count does not match message count")
         media: list[Any] = []
         thumbs = thumb_paths or [None] * len(messages)
-        for path, message, caption, thumb in zip(paths, messages, captions, thumbs):
+        kinds = [
+            _upload_media_kind(message, path)
+            for message, path in zip(messages, paths)
+        ]
+        for path, message, caption, thumb, kind in zip(
+            paths, messages, captions, thumbs, kinds
+        ):
             raw = message.raw
             kwargs: dict[str, Any] = {
                 "caption": caption.text or "",
@@ -999,9 +1354,9 @@ class PyrogramGateway:
                 ),
                 "caption_entities": caption.entities,
             }
-            if message.kind is MediaKind.PHOTO:
+            if kind is MediaKind.PHOTO:
                 media.append(InputMediaPhoto(path, **kwargs))
-            elif message.kind is MediaKind.VIDEO:
+            elif kind is MediaKind.VIDEO:
                 video = getattr(raw, "video", None)
                 video_file_name = message.file_name
                 if video_file_name and video_file_name.casefold().endswith(".gif"):
@@ -1021,7 +1376,7 @@ class PyrogramGateway:
                         **kwargs,
                     )
                 )
-            elif message.kind is MediaKind.ANIMATION:
+            elif kind is MediaKind.ANIMATION:
                 animation = getattr(raw, "animation", None) or getattr(raw, "document", None) or getattr(raw, "video", None)
                 media.append(
                     InputMediaAnimation(
@@ -1032,7 +1387,7 @@ class PyrogramGateway:
                         **kwargs,
                     )
                 )
-            elif message.kind is MediaKind.AUDIO:
+            elif kind is MediaKind.AUDIO:
                 audio = getattr(raw, "audio", None)
                 media.append(
                     InputMediaAudio(
@@ -1045,7 +1400,7 @@ class PyrogramGateway:
                         **kwargs,
                     )
                 )
-            elif message.kind in {MediaKind.DOCUMENT, MediaKind.OTHER}:
+            elif kind in {MediaKind.DOCUMENT, MediaKind.OTHER}:
                 media.append(
                     InputMediaDocument(
                         path,
@@ -1056,10 +1411,10 @@ class PyrogramGateway:
                 )
             else:
                 raise PermanentError(
-                    f"{message.kind.value} cannot be uploaded as part of an album"
+                    f"{kind.value} cannot be uploaded as part of an album"
                 )
         try:
-            if any(message.kind is MediaKind.VIDEO for message in messages):
+            if any(kind is MediaKind.VIDEO for kind in kinds):
                 # Pyrofork's high-level send_media_group marks any video with
                 # no audio track as an animation. That makes ordinary silent
                 # videos appear as GIFs. Build SendMultiMedia directly so each
@@ -1067,10 +1422,10 @@ class PyrogramGateway:
                 # Animated attribute, while preserving the album grouping.
                 peer = await self.client.resolve_peer(dest_chat_id)
                 multi_media = []
-                for path, message, caption, thumb_path in zip(
-                    paths, messages, captions, thumbs
+                for path, message, caption, thumb_path, kind in zip(
+                    paths, messages, captions, thumbs, kinds
                 ):
-                    if message.kind is MediaKind.PHOTO:
+                    if kind is MediaKind.PHOTO:
                         uploaded = await self.client.save_file(
                             path, progress=progress
                         )
@@ -1087,8 +1442,12 @@ class PyrogramGateway:
                                 file_reference=response.photo.file_reference,
                             )
                         )
-                    elif message.kind is MediaKind.VIDEO:
-                        video = getattr(message.raw, "video", None)
+                    elif kind is MediaKind.VIDEO:
+                        video = (
+                            getattr(message.raw, "video", None)
+                            or getattr(message.raw, "animation", None)
+                        )
+                        has_audio = await _video_has_audio(path)
                         uploaded_thumb = None
                         if thumb_path and os.path.isfile(thumb_path):
                             thumb_size = os.path.getsize(thumb_path)
@@ -1119,10 +1478,7 @@ class PyrogramGateway:
                                 media=pyro_raw.types.InputMediaUploadedDocument(
                                     file=uploaded,
                                     thumb=uploaded_thumb,
-                                    mime_type=self.client.guess_mime_type(path) or "video/mp4",
-                                    # Mark this as a silent video for album
-                                    # uploads. Do not add DocumentAttributeAnimated:
-                                    # that flag makes Telegram render it as a GIF.
+                                    mime_type="video/mp4",
                                     nosound_video=True,
                                     attributes=[
                                         pyro_raw.types.DocumentAttributeVideo(
@@ -1130,6 +1486,7 @@ class PyrogramGateway:
                                             duration=getattr(video, "duration", 0) or 0,
                                             w=getattr(video, "width", 0) or 0,
                                             h=getattr(video, "height", 0) or 0,
+                                            nosound=True if has_audio is False else None,
                                         ),
                                         pyro_raw.types.DocumentAttributeFilename(file_name=file_name),
                                     ],

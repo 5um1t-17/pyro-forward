@@ -25,6 +25,9 @@ MAX_REQUESTS_PER_DOWNLOAD_CONNECTION = 4
 # After Telegram asks us to wait, do not release sixteen queued GetFile calls
 # at precisely the same instant. That would immediately trigger another wait.
 DOWNLOAD_FLOODWAIT_RESUME_SPACING = 0.20
+# Session startup should be quick; a stuck foreign-DC authorization must not
+# leave a transfer waiting for the much longer per-file operation timeout.
+DOWNLOAD_SESSION_START_TIMEOUT = 60.0
 # Back off only source-media request starts after a GetFile wait, then restore
 # the configured pace once that media DC has remained stable.
 # Keep the adaptive floor in the user's requested 4–5 MiB/s range. A media
@@ -119,6 +122,12 @@ class _Pool:
                 test_mode = await client.storage.test_mode()
                 foreign_dc = self.dc_id != home_dc
                 self.foreign_dc = foreign_dc
+                log.info(
+                    "Opening download connections: dc=%s foreign_dc=%s connections=%s",
+                    self.dc_id,
+                    foreign_dc,
+                    self.manager.connections,
+                )
                 key = (await Auth(client, self.dc_id, test_mode).create() if foreign_dc
                     else await client.storage.auth_key())
                 sessions = [Session(client, self.dc_id, key, test_mode, is_media=True)
@@ -134,6 +143,7 @@ class _Pool:
                 if foreign_dc:
                     # Authorize this one key once; all media sessions share it.
                     # Only the authorization exchange is serialized, never GetFile.
+                    log.info("Authorizing download connections: dc=%s", self.dc_id)
                     async with self.manager.authorization_lock:
                         for attempt in range(3):
                             exported = await client.invoke(raw.functions.auth.ExportAuthorization(dc_id=self.dc_id),
@@ -484,7 +494,18 @@ class DownloadSessionManager:
             self.all_pools.add(pool)
         pool.users += 1
         try:
-            await asyncio.wait_for(pool.start(), timeout=timeout)
+            startup_timeout = min(float(timeout), DOWNLOAD_SESSION_START_TIMEOUT)
+            try:
+                await asyncio.wait_for(pool.start(), timeout=startup_timeout)
+            except asyncio.TimeoutError as exc:
+                log.warning(
+                    "Download connection startup timed out: dc=%s after=%.0fs",
+                    dc_id,
+                    startup_timeout,
+                )
+                raise TransientError(
+                    f"Timed out opening Telegram download connections for DC {dc_id}"
+                ) from exc
             yield pool
         except (CDNDownloadRequired, errors.FloodWait, errors.FloodPremiumWait, errors.FileReferenceExpired,
                 errors.FileReferenceInvalid, errors.FileReferenceEmpty):
