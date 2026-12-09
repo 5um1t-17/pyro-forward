@@ -22,6 +22,7 @@ from tgtransfer.transfer.filters import is_transferable
 from tgtransfer.transfer.models import (
     CaptionOptions,
     Destination,
+    FilterType,
     TransferConfig,
     TransferMode,
     TransferOptions,
@@ -206,6 +207,33 @@ class SavedTransferCommands:
         ])
 
     @staticmethod
+    def _batch_filter_keyboard(filter_value: str, prompt_large_files: bool):
+        filters = [
+            FilterType.EVERYTHING,
+            FilterType.MEDIA,
+            FilterType.PHOTOS,
+            FilterType.VIDEOS,
+            FilterType.DOCUMENTS,
+            FilterType.TEXT,
+        ]
+        rows = []
+        for index in range(0, len(filters), 2):
+            rows.append([
+                B(
+                    f"{'✓ ' if filter_type.value == filter_value else ''}{filter_type.label}",
+                    callback_data=f"saved:batchfilter:{filter_type.value}",
+                )
+                for filter_type in filters[index:index + 2]
+            ])
+        rows.extend([
+            [B("Yes ✓" if prompt_large_files else "Yes", callback_data="saved:largeprompt:yes"),
+             B("No ✓" if not prompt_large_files else "No", callback_data="saved:largeprompt:no")],
+            [B("Continue ➜", callback_data="saved:continue")],
+            [B("Cancel setup", callback_data="saved:cancel")],
+        ])
+        return M(rows)
+
+    @staticmethod
     def _caption_mode(captions: dict[str, bool]) -> str:
         if captions["original"] and captions["custom"]:
             return "append"
@@ -240,13 +268,30 @@ class SavedTransferCommands:
             state.data["transfer_options"] = options
             state.awaiting = "batch_transfer_options"
 
+    async def _ask_batch_filter(self, chat_id, state) -> None:
+        filter_value = state.data.setdefault("batch_filter", FilterType.EVERYTHING.value)
+        prompt_large_files = bool(state.data.setdefault("prompt_large_files", False))
+        card = await self._show(
+            chat_id,
+            state.card_message_id,
+            "▦ <b>Batch filter and large-file prompt</b>\n\n"
+            f"Content filter: <b>{html_escape(FilterType(filter_value).label)}</b>\n"
+            f"Warn before files over 200 MB: <b>{'Yes' if prompt_large_files else 'No'}</b>\n\n"
+            "When enabled, each large file waits up to 60 seconds for your Skip choice. "
+            "No response means continue automatically.",
+            self._batch_filter_keyboard(filter_value, prompt_large_files),
+        )
+        if card:
+            state.card_message_id = card
+            state.awaiting = "batch_filter_options"
+
     async def handle_batch_input(self, user_id: int, chat_id: int, message: Any) -> bool:
         state = self.conversations.get(user_id)
         if not state or state.name != "saved_batch" or not state.awaiting:
             return False
         if state.data["chat_id"] != chat_id:
             return False
-        if state.awaiting == "batch_transfer_options":
+        if state.awaiting in {"batch_transfer_options", "batch_filter_options"}:
             return True
         if state.awaiting == "batch_destination_choice":
             # Keep the choice and its buttons visible until the user selects one.
@@ -293,7 +338,9 @@ class SavedTransferCommands:
             await self._launch(user_id, chat_id, state.data["account_id"], gateway, source,
                 state.data["start_id"], reference.message_id, "batch", state.card_message_id,
                 destination, transfer_options=state.data["transfer_options"],
-                caption_options=state.data["caption_options"])
+                caption_options=state.data["caption_options"],
+                filter_type=FilterType(state.data.get("batch_filter", FilterType.EVERYTHING.value)),
+                prompt_large_files=bool(state.data.get("prompt_large_files", False)))
             self.conversations.clear(user_id)
         except Exception as exc:
             prompt = "numeric destination ID" if state.awaiting == "batch_destination_id" else (
@@ -346,9 +393,36 @@ class SavedTransferCommands:
         except Exception as exc:
             await self.sender.send_message(chat_id, f"✕ <b>Cannot transfer</b>\n{html_escape(self._error(exc))}")
 
+    async def skip_large_link(self, user_id: int, chat_id: int, args: list[str]) -> None:
+        if len(args) != 1:
+            await self.sender.send_message(
+                chat_id, "Usage: /skipthiswithmsglink https://t.me/channel/123"
+            )
+            return
+        try:
+            reference = parse_message_link(args[0])
+            account_id = await self._account(user_id)
+            gateway = await self.accounts.get_gateway(user_id, account_id)
+            source = await asyncio.wait_for(
+                gateway.resolve_chat(reference.reference), timeout=30
+            )
+            skipped = await self.engine.skip_large_file_by_source(
+                source.chat_id, reference.message_id, user_id, chat_id
+            )
+        except Exception as exc:
+            await self.sender.send_message(chat_id, f"✕ {html_escape(self._error(exc))}")
+            return
+        await self.sender.send_message(
+            chat_id,
+            "⏭ That large file was skipped before download."
+            if skipped else "That file has already started, or its 60-second skip window expired."
+        )
+
     async def _launch(self, user_id, chat_id, account_id, gateway, source, start, end, workflow, card,
                       destination: Destination | None = None, *,
-                      transfer_options: dict[str, Any], caption_options: CaptionOptions):
+                      transfer_options: dict[str, Any], caption_options: CaptionOptions,
+                      filter_type: FilterType = FilterType.EVERYTHING,
+                      prompt_large_files: bool = False):
         options = transfer_options
         if destination is None:
             saved = await gateway.resolve_chat("me")
@@ -360,6 +434,8 @@ class SavedTransferCommands:
             account_id=account_id, source=source,
             destinations=[destination],
             mode=TransferMode.DOWNLOAD_UPLOAD, start_id=start, end_id=end,
+            filter=filter_type,
+            prompt_large_files=prompt_large_files if workflow == "batch" else False,
             options=TransferOptions(
                 caption=caption_options,
                 dedupe=False,
@@ -372,6 +448,24 @@ class SavedTransferCommands:
             workflow=workflow, progress_message_id=card)
 
     async def callback(self, user_id: int, chat_id: int, callback, parts: list[str]) -> None:
+        if len(parts) == 4 and parts[1] == "skiplarge":
+            try:
+                message_id = int(parts[3])
+            except ValueError:
+                return
+            if await self.engine.skip_large_file_message(parts[2], message_id, user_id, chat_id):
+                if callback.message:
+                    await self.sender.edit_message_text(
+                        chat_id,
+                        callback.message.id,
+                        f"⏭ <b>Message {message_id} skipped</b>; it will not be downloaded.",
+                        reply_markup=None,
+                    )
+            else:
+                await self.sender.answer_callback(
+                    callback.id, "This large-file decision has already expired.", alert=True
+                )
+            return
         if len(parts) == 3 and parts[1] in {"prev", "next"}:
             runtime = self.engine.get_runtime(parts[2])
             if (runtime and runtime.user_id == user_id and runtime.run.workflow in {"batch", "dw"}
@@ -399,6 +493,35 @@ class SavedTransferCommands:
                     await self.engine.stop(runtime.run.run_id)
             return
         state = self.conversations.get(user_id)
+        if (
+            len(parts) == 3
+            and state
+            and state.name == "saved_batch"
+            and state.awaiting == "batch_filter_options"
+            and state.data["chat_id"] == chat_id
+            and callback.message
+            and state.card_message_id == callback.message.id
+        ):
+            if parts[1] == "batchfilter" and parts[2] in {item.value for item in FilterType}:
+                state.data["batch_filter"] = parts[2]
+            elif parts[1] == "largeprompt" and parts[2] in {"yes", "no"}:
+                state.data["prompt_large_files"] = parts[2] == "yes"
+            else:
+                return
+            card = await self._show(
+                chat_id, state.card_message_id,
+                "▦ <b>Batch filter and large-file prompt</b>\n\n"
+                f"Content filter: <b>{html_escape(FilterType(state.data['batch_filter']).label)}</b>\n"
+                f"Warn before files over 200 MB: <b>{'Yes' if state.data['prompt_large_files'] else 'No'}</b>\n\n"
+                "When enabled, each large file waits up to 60 seconds for your Skip choice. "
+                "No response means continue automatically.",
+                self._batch_filter_keyboard(
+                    state.data["batch_filter"], state.data["prompt_large_files"]
+                ),
+            )
+            if card:
+                state.card_message_id = card
+            return
         if (
             len(parts) == 4
             and parts[1] == "option"
@@ -432,6 +555,16 @@ class SavedTransferCommands:
                 state.data["transfer_options"] = options
             return
         if len(parts) == 2 and parts[1] == "continue":
+            if (
+                state and state.name == "saved_batch"
+                and state.awaiting == "batch_filter_options"
+                and state.data["chat_id"] == chat_id
+                and callback.message
+                and state.card_message_id == callback.message.id
+            ):
+                destination = Destination.from_dict(state.data["destination"])
+                await self._ask_start(chat_id, state, destination)
+                return
             if not (
                 state and state.name in {"saved_batch", "saved_dw"}
                 and state.awaiting in {"batch_transfer_options", "dw_transfer_options"}
@@ -498,8 +631,7 @@ class SavedTransferCommands:
         })
         state.data["caption_options"] = caption_options
         if state.name == "saved_batch":
-            destination = Destination.from_dict(state.data["destination"])
-            await self._ask_start(chat_id, state, destination)
+            await self._ask_batch_filter(chat_id, state)
             return
 
         reference_data = state.data["reference"]

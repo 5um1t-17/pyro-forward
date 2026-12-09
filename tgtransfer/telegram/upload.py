@@ -36,7 +36,11 @@ async def parallel_upload(
             if size <= 0 or size > limit_mib * 1024 * 1024:
                 raise ValueError(f"Invalid upload size; maximum is {limit_mib} MiB")
             parts = (size + PART_SIZE - 1) // PART_SIZE
-            worker_count = min(max(1, int(workers)), MAX_PARALLEL_UPLOAD_TRANSMISSIONS, parts)
+            configured_workers = min(max(1, int(workers)), MAX_PARALLEL_UPLOAD_TRANSMISSIONS, parts)
+            worker_count = min(
+                configured_workers,
+                max(1, int(getattr(client, "upload_effective_workers", configured_workers))),
+            )
             connection_count = min(max(1, int(connections)), MAX_PARALLEL_UPLOAD_CONNECTIONS, worker_count)
             file_id = client.rnd_id()
             is_big = size > BIG_FILE_THRESHOLD
@@ -50,6 +54,34 @@ async def parallel_upload(
             completed = 0
             last_report = 0.0
             request_latencies: list[float] = []
+            request_gate = asyncio.Condition()
+            active_requests = 0
+            adaptive_limit = worker_count
+            saw_floodwait = False
+
+            async def enter_request_slot() -> None:
+                nonlocal active_requests
+                async with request_gate:
+                    while active_requests >= adaptive_limit:
+                        await request_gate.wait()
+                    active_requests += 1
+
+            async def leave_request_slot() -> None:
+                nonlocal active_requests
+                async with request_gate:
+                    active_requests -= 1
+                    request_gate.notify_all()
+
+            async def reduce_upload_concurrency() -> int:
+                nonlocal adaptive_limit
+                async with request_gate:
+                    adaptive_limit = max(1, adaptive_limit // 2)
+                    client.upload_effective_workers = min(
+                        int(getattr(client, "upload_effective_workers", configured_workers)),
+                        adaptive_limit,
+                    )
+                    request_gate.notify_all()
+                    return adaptive_limit
 
             async def send_parts(session) -> None:
                 nonlocal next_part, completed, last_report
@@ -75,19 +107,34 @@ async def parallel_upload(
                                 file_id=file_id, file_part=part, bytes=chunk,
                             )
                         )
-                        wait_for_floodwait = getattr(client, "wait_for_floodwait", None)
+                    wait_for_floodwait = getattr(client, "wait_for_floodwait", None)
+                    while True:
                         if wait_for_floodwait:
                             await wait_for_floodwait()
+                        await enter_request_slot()
                         request_started = time.monotonic()
+                        retry_after = 0
                         try:
-                            accepted = await session.invoke(request, sleep_threshold=0)
+                            async with (slots if slots is not None else nullcontext()):
+                                accepted = await session.invoke(request, sleep_threshold=0)
                         except (errors.FloodWait, errors.FloodPremiumWait) as exc:
+                            retry_after = max(1, int(getattr(exc, "value", 1) or 1))
                             note_floodwait = getattr(client, "note_floodwait", None)
                             if note_floodwait:
-                                await note_floodwait(getattr(exc, "value", 1) or 1)
-                            raise
+                                await note_floodwait(retry_after)
+                            new_limit = await reduce_upload_concurrency()
+                            saw_floodwait = True
+                            log.warning(
+                                "Upload part rate-limited: part=%s wait=%ss; retrying same part with workers=%s",
+                                part,
+                                retry_after,
+                                new_limit,
+                            )
                         finally:
                             request_latencies.append(time.monotonic() - request_started)
+                            await leave_request_slot()
+                        if not retry_after:
+                            break
                     if not accepted:
                         raise OSError(f"Telegram rejected upload part {part}")
                     completed += len(chunk)
@@ -153,7 +200,17 @@ async def parallel_upload(
                     transfer_started - started_at, total_elapsed, size / total_elapsed / (1024 * 1024),
                 )
                 if is_big:
+                    if not saw_floodwait and worker_count < configured_workers:
+                        client.upload_effective_workers = min(
+                            configured_workers,
+                            int(getattr(client, "upload_effective_workers", worker_count)) + 1,
+                        )
                     return raw.types.InputFileBig(id=file_id, parts=parts, name=os.path.basename(path))
+                if not saw_floodwait and worker_count < configured_workers:
+                    client.upload_effective_workers = min(
+                        configured_workers,
+                        int(getattr(client, "upload_effective_workers", worker_count)) + 1,
+                    )
                 return raw.types.InputFile(
                     id=file_id, parts=parts, name=os.path.basename(path), md5_checksum=checksum.hexdigest()
                 )
@@ -183,6 +240,7 @@ class TransferClient(pyrogram.Client):
         self._floodwait_until = 0.0
         self._floodwait_lock = asyncio.Lock()
         self.upload_part_workers = min(max(1, upload_part_workers), MAX_PARALLEL_UPLOAD_TRANSMISSIONS)
+        self.upload_effective_workers = self.upload_part_workers
         self.upload_connections = min(max(1, upload_connections), MAX_PARALLEL_UPLOAD_CONNECTIONS)
         self.upload_part_semaphore = asyncio.Semaphore(self.upload_part_workers)
         # Pyrofork's native download path creates/imports a temporary media

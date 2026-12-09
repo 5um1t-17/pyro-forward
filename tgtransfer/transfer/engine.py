@@ -44,6 +44,7 @@ from tgtransfer.transfer.models import (
 from tgtransfer.utils import format_bytes, message_link, utcnow
 
 log = logging.getLogger("tgtransfer.engine")
+LARGE_FILE_PROMPT_THRESHOLD = 200 * 1024 * 1024
 
 
 class ProgressSink(Protocol):
@@ -85,6 +86,7 @@ class TaskRuntime:
     pause_event: asyncio.Event = field(default_factory=asyncio.Event)
     skip_event: asyncio.Event = field(default_factory=asyncio.Event)
     skip_message_ids: set[int] = field(default_factory=set)
+    large_file_events: dict[int, asyncio.Event] = field(default_factory=dict)
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
     task_number: int = 1
@@ -170,6 +172,8 @@ class TransferEngine:
     ) -> str:
         if workflow not in {"transfer", "batch", "dw"}:
             raise ValueError("Unknown transfer workflow")
+        if workflow != "batch":
+            config.prompt_large_files = False
         # Always transfer the selected source item; do not suppress it based on
         # a prior run's dedupe record, even for legacy saved jobs/configs.
         config.options.dedupe = False
@@ -515,6 +519,11 @@ class TransferEngine:
     async def _process_units(self, runtime, gateway, units) -> None:
         workers = self.settings.download_prefetch_workers if runtime.config.options.parallel_transfer else 1
         pipeline = None
+        if runtime.run.workflow == "batch" and runtime.config.prompt_large_files:
+            for unit in units:
+                for message in unit:
+                    if message.has_media and message.file_size > LARGE_FILE_PROMPT_THRESHOLD:
+                        runtime.large_file_events.setdefault(message.message_id, asyncio.Event())
         if runtime.config.mode is TransferMode.DOWNLOAD_UPLOAD and workers > 1:
             loop = asyncio.get_running_loop()
             notify_lock = threading.Lock()
@@ -548,6 +557,11 @@ class TransferEngine:
                     if runtime.stop_event.is_set():
                         raise TaskStopped()
                     await self._wait_if_paused(runtime)
+                    if runtime.run.workflow == "batch" and runtime.config.prompt_large_files:
+                        for message in unit:
+                            if message.has_media and message.file_size > LARGE_FILE_PROMPT_THRESHOLD:
+                                if not await self._confirm_large_file(runtime, message):
+                                    runtime.skip_message_ids.add(message.message_id)
                     if any(message.message_id in runtime.skip_message_ids for message in unit):
                         runtime.skip_message_ids.difference_update(
                             message.message_id for message in unit
@@ -600,7 +614,77 @@ class TransferEngine:
                 await pipeline.close()
             runtime.download_pipeline = None
 
+    async def _confirm_large_file(self, runtime: TaskRuntime, message: MessageRef) -> bool:
+        event = runtime.large_file_events.setdefault(message.message_id, asyncio.Event())
+        prompt_fn = getattr(self.progress, "large_file_prompt", None) if self.progress else None
+        prompt_id = None
+        if prompt_fn:
+            try:
+                prompt_id = await prompt_fn(
+                    runtime.user_id,
+                    runtime.report_chat_id,
+                    runtime.run.run_id,
+                    message,
+                    60,
+                )
+            except Exception:
+                log.warning(
+                    "Could not send large-file skip prompt; continuing transfer: msg=%s",
+                    message.message_id,
+                    exc_info=True,
+                )
+        if not prompt_id:
+            event.set()
+            runtime.large_file_events.pop(message.message_id, None)
+            return True
+
+        decision_task = asyncio.create_task(event.wait())
+        stop_task = asyncio.create_task(runtime.stop_event.wait())
+        timed_out = False
+        skipped = False
+        try:
+            done, _ = await asyncio.wait(
+                {decision_task, stop_task}, timeout=60,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_task in done and runtime.stop_event.is_set():
+                event.set()
+                raise TaskStopped()
+            if decision_task not in done:
+                timed_out = True
+                event.set()
+            skipped = message.message_id in runtime.skip_message_ids
+            if timed_out:
+                log.info("Large-file skip prompt expired; continuing: msg=%s", message.message_id)
+            if skipped:
+                log.info("Large-file skip accepted before download: msg=%s", message.message_id)
+        finally:
+            decision_task.cancel()
+            stop_task.cancel()
+            await asyncio.gather(decision_task, stop_task, return_exceptions=True)
+            event.set()
+            runtime.large_file_events.pop(message.message_id, None)
+        finish_fn = getattr(self.progress, "finish_large_file_prompt", None) if self.progress else None
+        if finish_fn:
+            try:
+                await finish_fn(runtime.report_chat_id, prompt_id, message, skipped)
+            except Exception:
+                log.debug("Could not update expired large-file prompt", exc_info=True)
+        return not skipped
+
     async def _prefetch_download(self, runtime, gateway, entry: PrefetchedDownload) -> None:
+        if (
+            runtime.run.workflow == "batch"
+            and runtime.config.prompt_large_files
+            and entry.message.has_media
+            and entry.message.file_size > LARGE_FILE_PROMPT_THRESHOLD
+        ):
+            decision = runtime.large_file_events.setdefault(
+                entry.message.message_id, asyncio.Event()
+            )
+            await decision.wait()
+            if entry.message.message_id in runtime.skip_message_ids:
+                return
         await runtime.pause_event.wait()
         if runtime.stop_event.is_set():
             raise TaskStopped()
@@ -1860,6 +1944,44 @@ class TransferEngine:
         runtime.item_status = "skipping current item"
         await self._emit(runtime)
         return True
+
+    async def skip_large_file_message(
+        self, run_id: str, message_id: int, user_id: int, chat_id: int
+    ) -> bool:
+        runtime = self._runtimes.get(run_id)
+        if (
+            not runtime
+            or runtime.user_id != user_id
+            or (runtime.run.report_chat_id or runtime.user_id) != chat_id
+            or runtime.run.workflow != "batch"
+            or not runtime.config.prompt_large_files
+        ):
+            return False
+        event = runtime.large_file_events.get(message_id)
+        if not event or event.is_set():
+            return False
+        runtime.skip_message_ids.add(message_id)
+        event.set()
+        runtime.item_status = f"skipping large file message {message_id}"
+        await self._emit(runtime)
+        return True
+
+    async def skip_large_file_by_source(
+        self, source_chat_id: int, message_id: int, user_id: int, report_chat_id: int
+    ) -> bool:
+        for runtime in tuple(self._runtimes.values()):
+            if (
+                runtime.user_id == user_id
+                and (runtime.run.report_chat_id or runtime.user_id) == report_chat_id
+                and runtime.config.source.chat_id == source_chat_id
+                and runtime.run.workflow == "batch"
+                and runtime.config.prompt_large_files
+            ):
+                if await self.skip_large_file_message(
+                    runtime.run.run_id, message_id, user_id, report_chat_id
+                ):
+                    return True
+        return False
 
     def parallel_download_items(self, runtime: TaskRuntime) -> list[dict[str, Any]]:
         """Return the bounded lookahead plus the item currently being delivered."""

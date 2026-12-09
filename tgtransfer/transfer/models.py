@@ -441,6 +441,7 @@ class TransferConfig:
     schedule: ScheduleSpec | None = None
     title: str = ""
     selected_message_ids: list[int] | None = None
+    prompt_large_files: bool = False
 
     def force_download_upload(self) -> "TransferConfig":
         """Normalize a user-facing transfer to the bot's single supported mode."""
@@ -502,6 +503,7 @@ class TransferConfig:
             "schedule": self.schedule.to_dict() if self.schedule else None,
             "title": self.title,
             "selected_message_ids": self.selected_message_ids,
+            "prompt_large_files": self.prompt_large_files,
         }
 
     @classmethod
@@ -520,6 +522,7 @@ class TransferConfig:
             schedule=ScheduleSpec.from_dict(data.get("schedule")),
             title=data.get("title", ""),
             selected_message_ids=data.get("selected_message_ids"),
+            prompt_large_files=bool(data.get("prompt_large_files", False)),
         )
 
 

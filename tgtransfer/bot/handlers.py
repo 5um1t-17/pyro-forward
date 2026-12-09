@@ -76,6 +76,7 @@ USER_COMMANDS = [
     "stats",
     "cleanup",
     "skip",
+    "skipthiswithmsglink",
     "cancel",
 ]
 ADMIN_COMMANDS = ["authorize", "revoke", "authorized_users"]
@@ -239,6 +240,8 @@ class BotHandlers:
                 await self._cleanup_prompt(user_id, chat_id)
             elif command == "skip":
                 await self._skip(user_id, chat_id)
+            elif command == "skipthiswithmsglink":
+                await self.saved_commands.skip_large_link(user_id, chat_id, args)
             elif command == "cancel":
                 await self._cancel(user_id, chat_id)
             elif command == "authorize":

@@ -191,6 +191,33 @@ class SavedProgressSink:
         self._cards: dict[str, _Card] = {}
         self._closed = False
 
+    async def large_file_prompt(self, user_id, chat_id, run_id, message, timeout_seconds=60):
+        source_link = message.link or message_link(message.chat_id, message.message_id)
+        name = message.file_name or f"message {message.message_id}"
+        text = (
+            "⚠️ <b>Large file: over 200 MB</b>\n\n"
+            f"File: <code>{html_escape(name[:160])}</code>\n"
+            f"Size: <b>{format_bytes(message.file_size)}</b>\n"
+            f"Source: <a href=\"{escape(source_link, quote=True)}\">open message</a>\n\n"
+            f"Skip within {timeout_seconds} seconds. If you don't respond, this file will download and transfer automatically.\n"
+            f"You can also send <code>/skipthiswithmsglink {html_escape(source_link)}</code>."
+        )
+        prompt = await self.sender.send_message(
+            chat_id,
+            text,
+            reply_markup=M([[B("Skip this message ⏭", callback_data=f"saved:skiplarge:{run_id}:{message.message_id}")]]),
+        )
+        return prompt.id if prompt else None
+
+    async def finish_large_file_prompt(self, chat_id, prompt_message_id, message, skipped):
+        outcome = "⏭ <b>Message skipped</b>; it will not be downloaded." if skipped else (
+            "⏱ <b>60 seconds elapsed</b>; continuing with download and transfer."
+        )
+        await self.sender.edit_message_text(
+            chat_id, prompt_message_id, f"{outcome}\nSource message: {message.message_id}",
+            reply_markup=None,
+        )
+
     async def update(self, snapshot: TaskSnapshot) -> None:
         if self._closed:
             return
@@ -257,11 +284,6 @@ class SavedProgressSink:
                 return
             snapshot = card.snapshot
             keyboard_rows = []
-            if parallel_items and not card.terminal:
-                keyboard_rows.append([
-                    B("←", callback_data=f"saved:prev:{snapshot.run_id}"),
-                    B("→", callback_data=f"saved:next:{snapshot.run_id}"),
-                ])
             if not card.terminal:
                 keyboard_rows.extend([
                     [
@@ -347,6 +369,16 @@ class TransferProgressRouter:
 
     async def notice(self, user_id, chat_id, text):
         await self.standard.notice(user_id, chat_id, text)
+
+    async def large_file_prompt(self, user_id, chat_id, run_id, message, timeout_seconds=60):
+        return await self.saved.large_file_prompt(
+            user_id, chat_id, run_id, message, timeout_seconds
+        )
+
+    async def finish_large_file_prompt(self, chat_id, prompt_message_id, message, skipped):
+        await self.saved.finish_large_file_prompt(
+            chat_id, prompt_message_id, message, skipped
+        )
 
     async def shutdown(self):
         try:
