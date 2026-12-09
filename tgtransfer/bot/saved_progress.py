@@ -9,6 +9,7 @@ from html import escape
 from pyrogram.types import InlineKeyboardMarkup as M
 
 from tgtransfer.bot.icons import button as B
+from tgtransfer.bot.retry_reports import retryable_ids
 
 from tgtransfer.transfer.models import RunStatus, TaskSnapshot
 from tgtransfer.utils import format_bytes, format_duration, html_escape, message_link, progress_bar
@@ -292,6 +293,13 @@ class SavedProgressSink:
                     ],
                     [B("Stop ■", callback_data=f"saved:stop:{snapshot.run_id}")],
                 ])
+            elif snapshot.workflow == "batch":
+                retry_count = len(retryable_ids(snapshot.skipped_items))
+                if retry_count:
+                    keyboard_rows.extend([
+                        [B(f"Retry failed · {retry_count} ↻", callback_data=f"retry:auto:{snapshot.run_id}")],
+                        [B("Main menu", callback_data="menu:main"), B("Close", callback_data="menu:close")],
+                    ])
             keyboard = M(keyboard_rows) if keyboard_rows else None
             chat_id = snapshot.report_chat_id or snapshot.user_id
             edited = card.message_id and await self.sender.edit_message_text(

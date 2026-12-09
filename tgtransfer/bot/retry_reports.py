@@ -35,10 +35,19 @@ class ReportRetries:
         action = parts[1] if len(parts) > 1 else ""
         run_id = parts[2] if len(parts) > 2 else ""
         run = await self.repos.runs.get(run_id)
-        if not run or run.user_id != user_id or run.workflow != "transfer" or not run.status.terminal:
+        if (
+            not run
+            or run.user_id != user_id
+            or run.workflow not in {"transfer", "batch"}
+            or (run.report_chat_id or run.user_id) != chat_id
+            or not run.status.terminal
+        ):
             await self.sender.answer_callback(callback.id, "This transfer report is unavailable.", alert=True)
             return
         items = selectable_items(run.skipped_items)
+        if run.workflow == "batch":
+            retryable = set(retryable_ids(run.skipped_items))
+            items = [item for item in items if item["message_id"] in retryable]
         valid = {item["message_id"] for item in items}
         key = (user_id, run_id)
         if key not in self.selections:
@@ -63,7 +72,9 @@ class ReportRetries:
                 await self.sender.answer_callback(callback.id, "This selection has already been queued.", alert=True)
                 return
             try:
-                child_id = await self.engine.start(config, user_id, report_chat_id=chat_id)
+                child_id = await self.engine.start(
+                    config, user_id, report_chat_id=chat_id, workflow=run.workflow
+                )
             except Exception:
                 await self.repos.runs.col.update_one({"run_id": run_id}, {"$unset": {field: ""}})
                 raise

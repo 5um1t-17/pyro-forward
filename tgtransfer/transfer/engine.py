@@ -67,6 +67,10 @@ class ItemSkipped(Exception):
     pass
 
 
+class SourceDownloadError(TransientError):
+    """A retryable failure while fetching source media, before upload starts."""
+
+
 class DestinationFailure(Exception):
     def __init__(self, reason: str, destination: str):
         super().__init__(reason)
@@ -970,6 +974,7 @@ class TransferEngine:
     ) -> tuple[list[int], str | None]:
         retry_limit = await self._retry_limit(runtime)
         attempts = 0
+        download_attempts = 0
         refetches = 0
         floodwaits = 0
         current_unit = unit
@@ -1021,6 +1026,37 @@ class TransferEngine:
                     self._validate_delivery_ids(current_unit, delivered_ids)
                     return delivered_ids, fallback
                 raise DestinationFailure(str(exc), destination.label) from exc
+            except SourceDownloadError as exc:
+                if runtime.run.workflow == "batch":
+                    download_attempts += 1
+                    log.warning(
+                        "Batch source download failed: msg=%s attempt=%s/2 error=%s",
+                        current_unit[0].message_id,
+                        download_attempts,
+                        str(exc)[:300],
+                    )
+                    if download_attempts >= 2:
+                        raise DestinationFailure(
+                            f"Source download failed after one retry: {exc}",
+                            destination.label,
+                        ) from exc
+                    await self._interruptible_sleep(2, runtime)
+                    continue
+                attempts += 1
+                reason = str(exc) or type(exc).__name__
+                log.warning(
+                    "Transfer attempt interrupted: msg=%s destination=%s attempt=%s retry_limit=%s error=%s: %s",
+                    current_unit[0].message_id, destination.chat_id, attempts, retry_limit,
+                    type(exc).__name__, reason,
+                    extra={"run_id": runtime.run.run_id, "message_id": current_unit[0].message_id,
+                        "error_type": type(exc).__name__, "reason": reason},
+                )
+                if attempts > retry_limit:
+                    raise DestinationFailure(
+                        f"Network/Telegram error after {attempts} attempts: {reason}",
+                        destination.label,
+                    ) from exc
+                await self._interruptible_sleep(min(2**attempts, 10), runtime)
             except (TransientError, asyncio.TimeoutError, OSError) as exc:
                 attempts += 1
                 reason = str(exc) or type(exc).__name__
@@ -1201,24 +1237,27 @@ class TransferEngine:
                     extra={"run_id": runtime.run.run_id, "message_id": message.message_id, "size_bytes": message.file_size},
                 )
                 await self._emit(runtime)
-                reused = await self._use_prefetched(runtime, entry) if entry else False
-                if not reused:
-                    await self._run_gateway(
-                        gateway.download_media(
-                            message,
-                            path,
-                            progress=self._download_progress(runtime),
-                            parallel=runtime.config.options.parallel_transfer,
-                        ),
-                        runtime,
-                        timeout=self.settings.chunk_operation_timeout,
-                    )
-                actual_size = os.path.getsize(path)
-                if message.file_size > 0 and actual_size != message.file_size:
-                    raise TransientError(
-                        f"Downloaded file size mismatch for message {message.message_id}: "
-                        f"{actual_size}/{message.file_size} bytes; refusing to upload"
-                    )
+                try:
+                    reused = await self._use_prefetched(runtime, entry) if entry else False
+                    if not reused:
+                        await self._run_gateway(
+                            gateway.download_media(
+                                message,
+                                path,
+                                progress=self._download_progress(runtime),
+                                parallel=runtime.config.options.parallel_transfer,
+                            ),
+                            runtime,
+                            timeout=self.settings.chunk_operation_timeout,
+                        )
+                    actual_size = os.path.getsize(path)
+                    if message.file_size > 0 and actual_size != message.file_size:
+                        raise TransientError(
+                            f"Downloaded file size mismatch for message {message.message_id}: "
+                            f"{actual_size}/{message.file_size} bytes; refusing to upload"
+                        )
+                except (TransientError, asyncio.TimeoutError, OSError) as exc:
+                    raise SourceDownloadError(str(exc) or type(exc).__name__) from exc
                 self._freeze_stage_timer(runtime, "download")
                 runtime.download_current = runtime.download_total
                 runtime.item_status = "Downloaded"
