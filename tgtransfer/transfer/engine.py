@@ -646,6 +646,7 @@ class TransferEngine:
         stop_task = asyncio.create_task(runtime.stop_event.wait())
         timed_out = False
         skipped = False
+        continued = False
         try:
             done, _ = await asyncio.wait(
                 {decision_task, stop_task}, timeout=60,
@@ -658,6 +659,7 @@ class TransferEngine:
                 timed_out = True
                 event.set()
             skipped = message.message_id in runtime.skip_message_ids
+            continued = decision_task in done and not timed_out and not skipped
             if timed_out:
                 log.info("Large-file skip prompt expired; continuing: msg=%s", message.message_id)
             if skipped:
@@ -671,7 +673,7 @@ class TransferEngine:
         finish_fn = getattr(self.progress, "finish_large_file_prompt", None) if self.progress else None
         if finish_fn:
             try:
-                await finish_fn(runtime.report_chat_id, prompt_id, message, skipped)
+                await finish_fn(runtime.report_chat_id, prompt_id, message, skipped, continued)
             except Exception:
                 log.debug("Could not update expired large-file prompt", exc_info=True)
         return not skipped
@@ -2002,6 +2004,26 @@ class TransferEngine:
         runtime.skip_message_ids.add(message_id)
         event.set()
         runtime.item_status = f"skipping large file message {message_id}"
+        await self._emit(runtime)
+        return True
+
+    async def continue_large_file_message(
+        self, run_id: str, message_id: int, user_id: int, chat_id: int
+    ) -> bool:
+        runtime = self._runtimes.get(run_id)
+        if (
+            not runtime
+            or runtime.user_id != user_id
+            or (runtime.run.report_chat_id or runtime.user_id) != chat_id
+            or runtime.run.workflow != "batch"
+            or not runtime.config.prompt_large_files
+        ):
+            return False
+        event = runtime.large_file_events.get(message_id)
+        if not event or event.is_set():
+            return False
+        event.set()
+        runtime.item_status = f"continuing large file message {message_id}"
         await self._emit(runtime)
         return True
 

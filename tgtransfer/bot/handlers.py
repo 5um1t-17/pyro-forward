@@ -239,7 +239,10 @@ class BotHandlers:
             elif command == "cleanup":
                 await self._cleanup_prompt(user_id, chat_id)
             elif command == "skip":
-                await self._skip(user_id, chat_id)
+                if args:
+                    await self.saved_commands.skip_large_link(user_id, chat_id, args)
+                else:
+                    await self._skip(user_id, chat_id)
             elif command == "skipthiswithmsglink":
                 await self.saved_commands.skip_large_link(user_id, chat_id, args)
             elif command == "cancel":

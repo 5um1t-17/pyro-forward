@@ -396,7 +396,7 @@ class SavedTransferCommands:
     async def skip_large_link(self, user_id: int, chat_id: int, args: list[str]) -> None:
         if len(args) != 1:
             await self.sender.send_message(
-                chat_id, "Usage: /skipthiswithmsglink https://t.me/channel/123"
+                chat_id, "Usage: /skip https://t.me/channel/123"
             )
             return
         try:
@@ -459,6 +459,24 @@ class SavedTransferCommands:
                         chat_id,
                         callback.message.id,
                         f"⏭ <b>Message {message_id} skipped</b>; it will not be downloaded.",
+                        reply_markup=None,
+                    )
+            else:
+                await self.sender.answer_callback(
+                    callback.id, "This large-file decision has already expired.", alert=True
+                )
+            return
+        if len(parts) == 4 and parts[1] == "continuelarge":
+            try:
+                message_id = int(parts[3])
+            except ValueError:
+                return
+            if await self.engine.continue_large_file_message(parts[2], message_id, user_id, chat_id):
+                if callback.message:
+                    await self.sender.edit_message_text(
+                        chat_id,
+                        callback.message.id,
+                        f"▶ <b>Continuing message {message_id}</b>; download is starting now.",
                         reply_markup=None,
                     )
             else:

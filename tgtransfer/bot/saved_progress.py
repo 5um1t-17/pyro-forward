@@ -201,17 +201,24 @@ class SavedProgressSink:
             f"Size: <b>{format_bytes(message.file_size)}</b>\n"
             f"Source: <a href=\"{escape(source_link, quote=True)}\">open message</a>\n\n"
             f"Skip within {timeout_seconds} seconds. If you don't respond, this file will download and transfer automatically.\n"
-            f"You can also send <code>/skipthiswithmsglink {html_escape(source_link)}</code>."
+            f"You can also send <code>/skip {html_escape(source_link)}</code>."
         )
         prompt = await self.sender.send_message(
             chat_id,
             text,
-            reply_markup=M([[B("Skip this message ⏭", callback_data=f"saved:skiplarge:{run_id}:{message.message_id}")]]),
+            reply_markup=M([[
+                B("Skip this message ⏭", callback_data=f"saved:skiplarge:{run_id}:{message.message_id}"),
+                B("Continue ▶", callback_data=f"saved:continuelarge:{run_id}:{message.message_id}"),
+            ]]),
         )
         return prompt.id if prompt else None
 
-    async def finish_large_file_prompt(self, chat_id, prompt_message_id, message, skipped):
-        outcome = "⏭ <b>Message skipped</b>; it will not be downloaded." if skipped else (
+    async def finish_large_file_prompt(
+        self, chat_id, prompt_message_id, message, skipped, continued=False
+    ):
+        outcome = (
+            "⏭ <b>Message skipped</b>; it will not be downloaded." if skipped else
+            "▶ <b>Continuing</b>; download and transfer are starting now." if continued else
             "⏱ <b>60 seconds elapsed</b>; continuing with download and transfer."
         )
         await self.sender.edit_message_text(
@@ -383,9 +390,11 @@ class TransferProgressRouter:
             user_id, chat_id, run_id, message, timeout_seconds
         )
 
-    async def finish_large_file_prompt(self, chat_id, prompt_message_id, message, skipped):
+    async def finish_large_file_prompt(
+        self, chat_id, prompt_message_id, message, skipped, continued=False
+    ):
         await self.saved.finish_large_file_prompt(
-            chat_id, prompt_message_id, message, skipped
+            chat_id, prompt_message_id, message, skipped, continued
         )
 
     async def shutdown(self):
