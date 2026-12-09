@@ -87,19 +87,43 @@ def compact_card(
             else:
                 item_label = item_status.replace("_", " ").title()
             item_total = item["total"] or message.file_size
-            item_current = min(item["current"], item_total) if item_total else item["current"]
-            item_percent = max(0, min(100, item_current * 100 / item_total)) if item_total else 0
+            is_current = message.message_id == snapshot.current_message_id
+            current_status = (snapshot.item_status or "").casefold() if is_current else item_status
+            download_total = (snapshot.download_total or item_total) if is_current else item_total
+            download_current = snapshot.download_current if is_current else item["current"]
+            if item_status == "ready" or current_status.startswith(("downloaded", "uploaded", "transferred")):
+                download_current = download_total
+            download_current = min(download_current, download_total) if download_total else download_current
+            download_percent = max(0, min(100, download_current * 100 / download_total)) if download_total else 0
+            upload_total = (snapshot.upload_total or message.file_size) if is_current else message.file_size
+            upload_current = snapshot.upload_current if is_current else 0
+            sent = is_current and current_status in {"uploaded", "transferred", "sent"}
+            uploading = is_current and current_status.startswith("upload") and not sent
+            if sent:
+                upload_current = upload_total
+            upload_current = min(upload_current, upload_total) if upload_total else upload_current
+            upload_percent = max(0, min(100, upload_current * 100 / upload_total)) if upload_total else 0
             item_name = message.file_name or f"{getattr(message.kind, 'value', 'media')} · message {message.message_id}"
             item_link = message.link or message_link(snapshot.source_chat_id, message.message_id)
+            visible_status = "Message sent" if sent else ("Uploading" if uploading else item_label)
+            upload_note = (
+                "✅ Message sent" if sent else
+                "Uploading now" if uploading else
+                "Not sent · download failed" if item_status == "failed" else
+                "Not sent · skipped" if item_status in {"skipped", "cancelled"} else
+                "Upload starts when this message reaches its turn"
+            )
             lines.extend([
                 "",
-                f"<b>Parallel download {selected_index + 1}/{len(parallel_items)}</b>",
+                f"<b>Parallel message {selected_index + 1}/{len(parallel_items)}</b>",
                 f"File: <code>{html_escape(item_name[:160])}</code>",
-                f"Message: <a href=\"{escape(item_link, quote=True)}\">{message.message_id}</a> · {item_label}",
-                f"<code>{progress_bar(item_current, item_total, 12)}</code> · {item_percent:.1f}%",
+                f"Message: <a href=\"{escape(item_link, quote=True)}\">{message.message_id}</a> · {visible_status}",
+                f"↓ Download · {download_percent:.1f}%",
+                f"<code>{progress_bar(download_current, download_total, 12)}</code> · {format_bytes(download_current)} / {format_bytes(download_total)}",
+                f"↑ Upload · {upload_percent:.1f}%",
+                f"<code>{progress_bar(upload_current, upload_total, 12)}</code> · {format_bytes(upload_current)} / {format_bytes(upload_total)}",
             ])
-            if item_total:
-                lines.append(f"{format_bytes(item_current)} / {format_bytes(item_total)}")
+            lines.append(upload_note)
             if item.get("error"):
                 lines.append(f"<i>{html_escape(item['error'][:160])}</i>")
     status = (snapshot.item_status or "").casefold()
@@ -159,7 +183,7 @@ class _Card:
 class SavedProgressSink:
     """One independently edited compact card per /dw or /batch run."""
 
-    def __init__(self, sender, repos, *, interval: float = 4.0):
+    def __init__(self, sender, repos, *, interval: float = 3.0):
         self.sender = sender
         self.repos = repos
         self.interval = max(0.01, interval)

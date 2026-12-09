@@ -177,8 +177,7 @@ class SafeBotSender:
             return True
         if not allow_during_flood:
             return False
-        # Permit a deliberate /start or /status refresh occasionally, while
-        # preventing every progress update from hammering the bot API.
+        # Allow occasional deliberate /status refreshes while a cooldown is active.
         loop = asyncio.get_running_loop()
         if loop.time() - self._last_flood_bypass < 3.0:
             return False
