@@ -95,7 +95,7 @@ class SavedTransferCommands:
             return message_id
         message = await self.sender.send_message(chat_id, text, reply_markup=keyboard)
         if message:
-            if message_id and message_id != message.id:
+            if not new_message and message_id and message_id != message.id:
                 await self.sender.delete_message(chat_id, message_id)
             return message.id
         return None
@@ -172,7 +172,7 @@ class SavedTransferCommands:
         card = await self._show(chat_id, state.card_message_id,
             f"↔ <b>Batch → {html_escape(destination.label)}</b>\n\n"
             "Send the <b>start message link</b> from the source, or forward that source message.",
-            self._cancel_keyboard())
+            self._cancel_keyboard(), new_message=True)
         if card:
             state.card_message_id = card
             state.data["destination"] = destination.to_dict()
@@ -260,7 +260,7 @@ class SavedTransferCommands:
             f"⚙️ <b>Batch settings → {html_escape(destination.label)}</b>\n\n"
             "Choose caption and thumbnail settings for this batch. "
             "These choices apply only to this transfer.",
-            self._options_keyboard(options),
+            self._options_keyboard(options), new_message=True,
         )
         if card:
             state.card_message_id = card
@@ -279,7 +279,7 @@ class SavedTransferCommands:
             f"Warn before files over 200 MB: <b>{'Yes' if prompt_large_files else 'No'}</b>\n\n"
             "When enabled, each large file waits up to 60 seconds for your Skip choice. "
             "No response means continue automatically.",
-            self._batch_filter_keyboard(filter_value, prompt_large_files),
+            self._batch_filter_keyboard(filter_value, prompt_large_files), new_message=True,
         )
         if card:
             state.card_message_id = card
@@ -614,7 +614,7 @@ class SavedTransferCommands:
                     card = await self._show(chat_id, state.card_message_id,
                         "↗ <b>Batch destination</b>\n\nSend the <b>numeric destination ID</b>, for example "
                         "<code>-1001234567890</code>.\nYour linked account must be able to upload there.",
-                        self._cancel_keyboard())
+                        self._cancel_keyboard(), new_message=True)
                     if card:
                         state.card_message_id = card
                         state.awaiting = "batch_destination_id"
