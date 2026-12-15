@@ -68,31 +68,67 @@ class TelegramRichMessages:
         pieces = [f"<p>{body}</p>"]
         rows = getattr(reply_markup, "inline_keyboard", None) or ()
         keyboard_rows = []
+
+        def full_width(button: Any) -> bool:
+            label = str(getattr(button, "text", "Button")).strip()
+            callback_data = str(getattr(button, "callback_data", "") or "")
+            return (
+                label.casefold() in {"close", "❌ close", "cancel"}
+                or len(label) > 24
+                or callback_data.endswith(":noop")
+            )
+
+        def append_group(buttons: list[Any]) -> None:
+            rendered = []
+            for button in buttons:
+                label = html.escape(str(getattr(button, "text", "Button")), quote=False)
+                callback_data = getattr(button, "callback_data", None)
+                url = getattr(button, "url", None)
+                if callback_data is not None:
+                    kind, attr_name, value = "callback_data", "data", callback_data
+                elif url:
+                    kind, attr_name, value = "url", "url", url
+                else:
+                    log.warning("skipping unsupported rich-message button", extra={"label": label[:40]})
+                    continue
+                style = getattr(button, "style", None)
+                style_name = getattr(style, "name", None) or getattr(style, "value", None) or style
+                style_attr = f' style="{html.escape(str(style_name).casefold(), quote=True)}"' if style_name else ""
+                value_attr = html.escape(str(value), quote=True)
+                rendered.append(
+                    f'<tg-button type="{kind}"{style_attr} {attr_name}="{value_attr}">{label}</tg-button>'
+                )
+            if rendered:
+                keyboard_rows.append(
+                    '<tg-button-row align="center">' + "".join(rendered) + "</tg-button-row>"
+                )
+
+        pending: list[Any] = []
+
+        def flush_pending() -> None:
+            while pending:
+                append_group(pending[:2])
+                del pending[:2]
+
         for row in rows:
-            for start in range(0, len(row), 2):
-                rendered = []
-                for button in row[start:start + 2]:
-                    label = html.escape(str(getattr(button, "text", "Button")), quote=False)
-                    callback_data = getattr(button, "callback_data", None)
-                    url = getattr(button, "url", None)
-                    if callback_data is not None:
-                        kind, attr_name, value = "callback_data", "data", callback_data
-                    elif url:
-                        kind, attr_name, value = "url", "url", url
+            if len(row) > 1 and all(not full_width(button) for button in row):
+                flush_pending()
+                for start in range(0, len(row), 2):
+                    group = list(row[start:start + 2])
+                    if len(group) == 1 and not full_width(group[0]):
+                        pending.extend(group)
                     else:
-                        log.warning("skipping unsupported rich-message button", extra={"label": label[:40]})
-                        continue
-                    style = getattr(button, "style", None)
-                    style_name = getattr(style, "name", None) or getattr(style, "value", None) or style
-                    style_attr = f' style="{html.escape(str(style_name).casefold(), quote=True)}"' if style_name else ""
-                    value_attr = html.escape(str(value), quote=True)
-                    rendered.append(
-                        f'<tg-button type="{kind}"{style_attr} {attr_name}="{value_attr}">{label}</tg-button>'
-                    )
-                if rendered:
-                    keyboard_rows.append(
-                        '<tg-button-row align="center">' + "".join(rendered) + "</tg-button-row>"
-                    )
+                        append_group(group)
+            else:
+                for button in row:
+                    if full_width(button):
+                        flush_pending()
+                        append_group([button])
+                    else:
+                        pending.append(button)
+                        if len(pending) == 2:
+                            flush_pending()
+        flush_pending()
         if keyboard_rows:
             pieces.append("<hr/>")
             pieces.extend(keyboard_rows)
