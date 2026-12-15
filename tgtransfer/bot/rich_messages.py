@@ -92,7 +92,9 @@ class TelegramRichMessages:
                         f'<tg-button type="{kind}"{style_attr} {attr_name}="{value_attr}">{label}</tg-button>'
                     )
                 if rendered:
-                    pieces.append('<tg-button-row align="left">' + "".join(rendered) + "</tg-button-row>")
+                    # Center each original keyboard row so variable label widths do
+                    # not make controls look like they drift across the message.
+                    pieces.append('<tg-button-row align="center">' + "".join(rendered) + "</tg-button-row>")
         return "".join(pieces)
 
     async def send_rich_message(self, chat_id: int, text: str, reply_markup: Any) -> dict[str, Any]:
