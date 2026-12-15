@@ -69,29 +69,36 @@ class TelegramRichMessages:
         rows = getattr(reply_markup, "inline_keyboard", None) or ()
         keyboard_rows = []
         for row in rows:
-            for button in row:
-                label = html.escape(str(getattr(button, "text", "Button")), quote=False)
-                callback_data = getattr(button, "callback_data", None)
-                url = getattr(button, "url", None)
-                if callback_data is not None:
-                    kind, attr_name, value = "callback_data", "data", callback_data
-                elif url:
-                    kind, attr_name, value = "url", "url", url
-                else:
-                    log.warning("skipping unsupported rich-message button", extra={"label": label[:40]})
-                    continue
-                style = getattr(button, "style", None)
-                style_name = getattr(style, "name", None) or getattr(style, "value", None) or style
-                style_attr = f' style="{html.escape(str(style_name).casefold(), quote=True)}"' if style_name else ""
-                value_attr = html.escape(str(value), quote=True)
-                keyboard_rows.append(
-                    '<tg-button-row align="center">'
-                    f'<tg-button type="{kind}"{style_attr} {attr_name}="{value_attr}">{label}</tg-button>'
-                    '</tg-button-row>'
-                )
+            for start in range(0, len(row), 2):
+                rendered = []
+                for button in row[start:start + 2]:
+                    label = html.escape(str(getattr(button, "text", "Button")), quote=False)
+                    callback_data = getattr(button, "callback_data", None)
+                    url = getattr(button, "url", None)
+                    if callback_data is not None:
+                        kind, attr_name, value = "callback_data", "data", callback_data
+                    elif url:
+                        kind, attr_name, value = "url", "url", url
+                    else:
+                        log.warning("skipping unsupported rich-message button", extra={"label": label[:40]})
+                        continue
+                    style = getattr(button, "style", None)
+                    style_name = getattr(style, "name", None) or getattr(style, "value", None) or style
+                    style_attr = f' style="{html.escape(str(style_name).casefold(), quote=True)}"' if style_name else ""
+                    value_attr = html.escape(str(value), quote=True)
+                    rendered.append(
+                        f'<tg-button type="{kind}"{style_attr} {attr_name}="{value_attr}">{label}</tg-button>'
+                    )
+                if rendered:
+                    keyboard_rows.append(
+                        '<tg-button-row align="center">' + "".join(rendered) + "</tg-button-row>"
+                    )
         if keyboard_rows:
             pieces.append("<hr/>")
-            pieces.extend(keyboard_rows)
+            for index, row_html in enumerate(keyboard_rows):
+                if index:
+                    pieces.append("<br/>")
+                pieces.append(row_html)
         return "".join(pieces)
 
     async def send_rich_message(self, chat_id: int, text: str, reply_markup: Any) -> dict[str, Any]:

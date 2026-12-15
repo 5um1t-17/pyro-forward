@@ -158,7 +158,7 @@ class Application:
         )
 
         self._forwarder = LogChannelForwarder(settings, sender)
-        handlers.register()
+        handlers.register(bot_api_callbacks=bool(self._rich_messages and self._rich_messages.enabled))
         self._media_echo = handlers.media_echo
         self._forwarder.install()
 

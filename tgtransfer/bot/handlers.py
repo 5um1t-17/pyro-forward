@@ -166,7 +166,7 @@ class BotHandlers:
         self.report_retries = ReportRetries(repos, engine, sender)
         self.media_echo = MediaEcho(sender, repos)
 
-    def register(self) -> None:
+    def register(self, *, bot_api_callbacks: bool = False) -> None:
         self.client.add_handler(
             MessageHandler(
                 self.on_command,
@@ -184,18 +184,19 @@ class BotHandlers:
             self.on_media,
             filters.private & (filters.photo | filters.video | filters.animation | filters.document | filters.audio) & ~command_filter,
         ))
-        self.client.add_handler(
-            CallbackQueryHandler(
-                self.on_callback,
-                filters.create(
-                    lambda _filter, _client, query: bool(
-                        query.message
-                        and query.message.chat
-                        and query.message.chat.type == enums.ChatType.PRIVATE
-                    )
-                ),
+        if not bot_api_callbacks:
+            self.client.add_handler(
+                CallbackQueryHandler(
+                    self.on_callback,
+                    filters.create(
+                        lambda _filter, _client, query: bool(
+                            query.message
+                            and query.message.chat
+                            and query.message.chat.type == enums.ChatType.PRIVATE
+                        )
+                    ),
+                )
             )
-        )
 
     @_serialize_user_update
     async def on_command(self, client: Any, message: Any) -> None:
