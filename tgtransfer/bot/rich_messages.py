@@ -95,10 +95,7 @@ class TelegramRichMessages:
                     )
         if keyboard_rows:
             pieces.append("<hr/>")
-            for index, row_html in enumerate(keyboard_rows):
-                if index:
-                    pieces.append("<br/>")
-                pieces.append(row_html)
+            pieces.extend(keyboard_rows)
         return "".join(pieces)
 
     async def send_rich_message(self, chat_id: int, text: str, reply_markup: Any) -> dict[str, Any]:
