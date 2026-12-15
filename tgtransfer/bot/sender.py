@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta
-from types import SimpleNamespace
 from typing import Any
 
 from pyrogram import errors
@@ -11,7 +10,6 @@ from pyrogram.enums import ParseMode
 from pyrogram.types import Message
 
 from tgtransfer.bot.icons import button_style_matrix
-from tgtransfer.bot.rich_messages import BotApiError, TelegramRichMessages
 from tgtransfer.db.repositories import Repositories
 from tgtransfer.utils import utcnow
 
@@ -19,14 +17,7 @@ log = logging.getLogger("tgtransfer.bot.sender")
 
 
 class SafeBotSender:
-    def __init__(
-        self,
-        client: Any,
-        repos: Repositories,
-        min_interval: float = 0.5,
-        *,
-        rich_messages: TelegramRichMessages | None = None,
-    ):
+    def __init__(self, client: Any, repos: Repositories, min_interval: float = 0.5):
         self.client = client
         self.repos = repos
         self.min_interval = max(0.2, min_interval)
@@ -37,8 +28,6 @@ class SafeBotSender:
         self._last_flood_bypass = 0.0
         self.floodwait_until: datetime | None = None
         self._keyboard_styles: dict[tuple[int, int], tuple[tuple[Any, ...], ...]] = {}
-        self.rich_messages = rich_messages
-        self._rich_message_ids: set[tuple[int, int]] = set()
 
     def button_styles(self, chat_id: int, message_id: int):
         return self._keyboard_styles.get((int(chat_id), int(message_id)))
@@ -70,22 +59,6 @@ class SafeBotSender:
                 return None
             await self._throttle()
             try:
-                if reply_markup is not None and self.rich_messages and self.rich_messages.enabled:
-                    try:
-                        result = await self.rich_messages.send_rich_message(chat_id, text, reply_markup)
-                        message_id = int(result["message_id"])
-                        self._rich_message_ids.add((int(chat_id), message_id))
-                        self._remember_keyboard_styles(chat_id, message_id, reply_markup)
-                        return SimpleNamespace(
-                            id=message_id,
-                            chat=SimpleNamespace(id=int(chat_id), type="private"),
-                        )
-                    except BotApiError as exc:
-                        if exc.retry_after:
-                            await self._note_floodwait(SimpleNamespace(value=exc.retry_after))
-                        log.warning("Rich Message send failed, using standard inline keyboard: %s", exc)
-                    except Exception:
-                        log.warning("Rich Message transport unavailable, using standard inline keyboard", exc_info=True)
                 message = await self.client.send_message(
                     chat_id,
                     text,
@@ -147,20 +120,6 @@ class SafeBotSender:
             await self._throttle()
             self._last_chat_edit[chat_id] = loop.time()
             try:
-                rich_key = (int(chat_id), int(message_id))
-                if self.rich_messages and self.rich_messages.enabled and (reply_markup is not None or rich_key in self._rich_message_ids):
-                    try:
-                        await self.rich_messages.edit_rich_message(
-                            chat_id, message_id, text, reply_markup
-                        )
-                        self._remember_keyboard_styles(chat_id, message_id, reply_markup)
-                        return True
-                    except BotApiError as exc:
-                        if exc.retry_after:
-                            await self._note_floodwait(SimpleNamespace(value=exc.retry_after))
-                        log.warning("Rich Message edit failed, using standard message edit: %s", exc)
-                    except Exception:
-                        log.warning("Rich Message edit transport unavailable, using standard message edit", exc_info=True)
                 await self.client.edit_message_text(
                     chat_id,
                     message_id,
@@ -188,19 +147,6 @@ class SafeBotSender:
                 return False
             await self._throttle()
             try:
-                rich_key = (int(chat_id), int(message_id))
-                if self.rich_messages and self.rich_messages.enabled and rich_key in self._rich_message_ids:
-                    try:
-                        deleted = await self.rich_messages.delete_message(chat_id, message_id)
-                        self._rich_message_ids.discard(rich_key)
-                        self._keyboard_styles.pop(rich_key, None)
-                        return deleted
-                    except BotApiError as exc:
-                        if exc.retry_after:
-                            await self._note_floodwait(SimpleNamespace(value=exc.retry_after))
-                        log.warning("Rich Message delete failed, trying MTProto delete: %s", exc)
-                    except Exception:
-                        log.warning("Rich Message delete transport unavailable, trying MTProto delete", exc_info=True)
                 await self.client.delete_messages(chat_id, message_id)
                 return True
             except errors.FloodWait as exc:
@@ -221,16 +167,9 @@ class SafeBotSender:
                 await asyncio.sleep(callback_wait)
             self._last_callback_answer = loop.time()
             try:
-                if self.rich_messages and self.rich_messages.enabled and self.rich_messages.is_rich_callback(str(callback_id)):
-                    await self.rich_messages.answer_callback(str(callback_id), text, alert)
-                    return
                 await self.client.answer_callback_query(
                     callback_id, text, show_alert=alert
                 )
-            except BotApiError as exc:
-                if exc.retry_after:
-                    await self._note_floodwait(SimpleNamespace(value=exc.retry_after))
-                log.debug("callback answer failed", exc_info=True)
             except errors.FloodWait as exc:
                 await self._note_floodwait(exc)
             except Exception:
