@@ -82,9 +82,9 @@ class TelegramRichMessages:
             rendered = []
             for button in buttons:
                 raw_label = str(getattr(button, "text", "Button")).strip()
-                # Thin spaces add a small visual inset because Rich Message rows
-                # do not expose a separate button-gap setting.
-                label = html.escape(f"\u2009{raw_label}\u2009", quote=False)
+                # Rich Message rows expose no gap field, so en spaces provide
+                # a wider visual inset between paired button pills.
+                label = html.escape(f"\u2002\u2002{raw_label}\u2002\u2002", quote=False)
                 callback_data = getattr(button, "callback_data", None)
                 url = getattr(button, "url", None)
                 if callback_data is not None:
