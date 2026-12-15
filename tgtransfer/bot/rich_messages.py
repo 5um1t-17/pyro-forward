@@ -67,34 +67,31 @@ class TelegramRichMessages:
         body = body.replace("\n", "<br/>")
         pieces = [f"<p>{body}</p>"]
         rows = getattr(reply_markup, "inline_keyboard", None) or ()
+        keyboard_rows = []
         for row in rows:
-            for start in range(0, len(row), 8):
-                buttons = row[start:start + 8]
-                if not buttons:
+            for button in row:
+                label = html.escape(str(getattr(button, "text", "Button")), quote=False)
+                callback_data = getattr(button, "callback_data", None)
+                url = getattr(button, "url", None)
+                if callback_data is not None:
+                    kind, attr_name, value = "callback_data", "data", callback_data
+                elif url:
+                    kind, attr_name, value = "url", "url", url
+                else:
+                    log.warning("skipping unsupported rich-message button", extra={"label": label[:40]})
                     continue
-                rendered = []
-                for button in buttons:
-                    label = html.escape(str(getattr(button, "text", "Button")), quote=False)
-                    callback_data = getattr(button, "callback_data", None)
-                    url = getattr(button, "url", None)
-                    if callback_data is not None:
-                        kind, attr_name, value = "callback_data", "data", callback_data
-                    elif url:
-                        kind, attr_name, value = "url", "url", url
-                    else:
-                        log.warning("skipping unsupported rich-message button", extra={"label": label[:40]})
-                        continue
-                    style = getattr(button, "style", None)
-                    style_name = getattr(style, "name", None) or getattr(style, "value", None) or style
-                    style_attr = f' style="{html.escape(str(style_name).casefold(), quote=True)}"' if style_name else ""
-                    value_attr = html.escape(str(value), quote=True)
-                    rendered.append(
-                        f'<tg-button type="{kind}"{style_attr} {attr_name}="{value_attr}">{label}</tg-button>'
-                    )
-                if rendered:
-                    # Center each original keyboard row so variable label widths do
-                    # not make controls look like they drift across the message.
-                    pieces.append('<tg-button-row align="center">' + "".join(rendered) + "</tg-button-row>")
+                style = getattr(button, "style", None)
+                style_name = getattr(style, "name", None) or getattr(style, "value", None) or style
+                style_attr = f' style="{html.escape(str(style_name).casefold(), quote=True)}"' if style_name else ""
+                value_attr = html.escape(str(value), quote=True)
+                keyboard_rows.append(
+                    '<tg-button-row align="center">'
+                    f'<tg-button type="{kind}"{style_attr} {attr_name}="{value_attr}">{label}</tg-button>'
+                    '</tg-button-row>'
+                )
+        if keyboard_rows:
+            pieces.append("<hr/>")
+            pieces.extend(keyboard_rows)
         return "".join(pieces)
 
     async def send_rich_message(self, chat_id: int, text: str, reply_markup: Any) -> dict[str, Any]:
