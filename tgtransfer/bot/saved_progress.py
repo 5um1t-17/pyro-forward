@@ -6,9 +6,7 @@ import time
 from dataclasses import dataclass, field
 from html import escape
 
-from pyrogram.types import InlineKeyboardMarkup as M
-
-from tgtransfer.bot.icons import button as B
+from tgtransfer.bot.icons import button as B, markup as M
 from tgtransfer.bot.retry_reports import retryable_ids
 
 from tgtransfer.transfer.models import RunStatus, TaskSnapshot
@@ -209,7 +207,7 @@ class SavedProgressSink:
             reply_markup=M([[
                 B("Skip this message ⏭", callback_data=f"saved:skiplarge:{run_id}:{message.message_id}"),
                 B("Continue ▶", callback_data=f"saved:continuelarge:{run_id}:{message.message_id}"),
-            ]]),
+            ]], style_scope=f"large:{run_id}:{message.message_id}"),
         )
         return prompt.id if prompt else None
 
@@ -307,7 +305,7 @@ class SavedProgressSink:
                         [B(f"Retry failed · {retry_count} ↻", callback_data=f"retry:auto:{snapshot.run_id}")],
                         [B("Main menu", callback_data="menu:main"), B("Close", callback_data="menu:close")],
                     ])
-            keyboard = M(keyboard_rows) if keyboard_rows else None
+            keyboard = M(keyboard_rows, style_scope=f"transfer:{snapshot.run_id}") if keyboard_rows else None
             chat_id = snapshot.report_chat_id or snapshot.user_id
             edited = card.message_id and await self.sender.edit_message_text(
                 chat_id, card.message_id, text, reply_markup=keyboard)

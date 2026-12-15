@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-from pyrogram.types import InlineKeyboardMarkup as M
-from tgtransfer.bot.icons import button as B
+from tgtransfer.bot.icons import button as B, markup as M
 from tgtransfer.transfer.models import TransferConfig
 from tgtransfer.utils import html_escape
 

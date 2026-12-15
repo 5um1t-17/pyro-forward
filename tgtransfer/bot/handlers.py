@@ -10,8 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pyrogram import enums, filters
 from pyrogram.handlers import CallbackQueryHandler, MessageHandler
 from pymongo.errors import AutoReconnect, ConnectionFailure, NetworkTimeout, ServerSelectionTimeoutError
-from tgtransfer.bot.icons import button as B
-from pyrogram.types import InlineKeyboardMarkup as M
+from tgtransfer.bot.icons import button as B, button_style_matrix, button_style_scope, markup as M
 
 from tgtransfer.bot import format as fmt
 from tgtransfer.bot.access import AccessControl
@@ -99,23 +98,35 @@ def _serialize_user_update(handler):
         if user is None:
             return
         lock = self._interaction_locks.setdefault(user.id, asyncio.Lock())
+        callback_message = getattr(update, "message", None) if hasattr(update, "data") else None
+        screen = callback_message or update
+        screen_id = getattr(screen, "id", None)
+        if callback_message is None:
+            command = getattr(update, "command", None) or []
+            is_start_command = bool(command and str(command[0]).casefold() == "start")
+            if not is_start_command:
+                screen_id = getattr(self, "_screens", {}).get(user.id) or screen_id
+        chat = getattr(screen, "chat", None) or getattr(update, "chat", None)
+        chat_id = getattr(chat, "id", user.id)
+        style_scope = f"{chat_id}:{screen_id or user.id}"
+        previous_styles = button_style_matrix(getattr(screen, "reply_markup", None))
+        if previous_styles is None and screen_id:
+            previous_styles = self.sender.button_styles(chat_id, screen_id)
         async with lock:
-            try:
-                return await handler(self, client, update)
-            except _DATABASE_CONNECTION_ERRORS as exc:
-                log.warning("database unavailable while handling user update: %s", type(exc).__name__)
-                message = getattr(update, "message", None)
-                chat = getattr(update, "chat", None) or getattr(message, "chat", None)
-                chat_id = getattr(chat, "id", None) or user.id
-                callback_id = getattr(update, "id", None) if hasattr(update, "data") else None
-                if callback_id:
-                    await self.sender.answer_callback(
-                        callback_id, "Database is reconnecting. Please try again shortly.", alert=True
-                    )
-                else:
-                    await self.sender.send_message(
-                        chat_id, "Database is reconnecting. Please try again shortly."
-                    )
+            with button_style_scope(style_scope, existing_styles=previous_styles):
+                try:
+                    return await handler(self, client, update)
+                except _DATABASE_CONNECTION_ERRORS as exc:
+                    log.warning("database unavailable while handling user update: %s", type(exc).__name__)
+                    callback_id = getattr(update, "id", None) if hasattr(update, "data") else None
+                    if callback_id:
+                        await self.sender.answer_callback(
+                            callback_id, "Database is reconnecting. Please try again shortly.", alert=True
+                        )
+                    else:
+                        await self.sender.send_message(
+                            chat_id, "Database is reconnecting. Please try again shortly."
+                        )
     return wrapped
 
 

@@ -7,9 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from pyrogram.types import InlineKeyboardMarkup as M
-
-from tgtransfer.bot.icons import button as B
+from tgtransfer.bot.icons import button as B, markup as M
 
 from tgtransfer.bot.state import ConversationState
 from tgtransfer.telegram.gateway import FloodWaitError, PermanentError, SourceAccessError

@@ -9,6 +9,7 @@ from pyrogram import errors
 from pyrogram.enums import ParseMode
 from pyrogram.types import Message
 
+from tgtransfer.bot.icons import button_style_matrix
 from tgtransfer.db.repositories import Repositories
 from tgtransfer.utils import utcnow
 
@@ -26,16 +27,22 @@ class SafeBotSender:
         self._last_callback_answer = 0.0
         self._last_flood_bypass = 0.0
         self.floodwait_until: datetime | None = None
+        self._keyboard_styles: dict[tuple[int, int], tuple[tuple[Any, ...], ...]] = {}
+
+    def button_styles(self, chat_id: int, message_id: int):
+        return self._keyboard_styles.get((int(chat_id), int(message_id)))
+
+    def _remember_keyboard_styles(self, chat_id: int, message_id: int, reply_markup: Any) -> None:
+        key = (int(chat_id), int(message_id))
+        styles = button_style_matrix(reply_markup)
+        if styles:
+            self._keyboard_styles[key] = styles
+        else:
+            self._keyboard_styles.pop(key, None)
 
     @property
     def busy(self) -> bool:
         return bool(self.floodwait_until and self.floodwait_until > utcnow())
-
-    @property
-    def floodwait_remaining(self) -> float:
-        if not self.floodwait_until:
-            return 0.0
-        return max(0.0, (self.floodwait_until - utcnow()).total_seconds())
 
     async def send_message(
         self,
@@ -52,13 +59,16 @@ class SafeBotSender:
                 return None
             await self._throttle()
             try:
-                return await self.client.send_message(
+                message = await self.client.send_message(
                     chat_id,
                     text,
                     parse_mode=ParseMode.HTML,
                     reply_markup=reply_markup,
                     disable_web_page_preview=disable_web_page_preview,
                 )
+                if message:
+                    self._remember_keyboard_styles(chat_id, message.id, reply_markup)
+                return message
             except errors.MessageNotModified:
                 return None
             except errors.FloodWait as exc:
@@ -118,6 +128,7 @@ class SafeBotSender:
                     reply_markup=reply_markup,
                     disable_web_page_preview=True,
                 )
+                self._remember_keyboard_styles(chat_id, message_id, reply_markup)
                 return True
             except errors.MessageNotModified:
                 return True

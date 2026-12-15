@@ -7,8 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from tgtransfer.bot.icons import button as B
-from pyrogram.types import InlineKeyboardMarkup as M
+from tgtransfer.bot.icons import button as B, markup as M
 
 from tgtransfer.bot import format as fmt
 from tgtransfer.bot.access import AccessControl

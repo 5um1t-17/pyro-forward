@@ -9,8 +9,7 @@ from dataclasses import replace
 from tgtransfer.bot import format as fmt
 from tgtransfer.bot.retry_reports import selectable_items, retryable_ids
 from tgtransfer.bot.keyboards import task_card_keyboard
-from tgtransfer.bot.icons import button as B
-from pyrogram.types import InlineKeyboardMarkup as M
+from tgtransfer.bot.icons import button as B, markup as M
 from tgtransfer.bot.sender import SafeBotSender
 from tgtransfer.db.repositories import Repositories
 from tgtransfer.transfer.models import RunStatus, TaskSnapshot
@@ -139,7 +138,7 @@ class ProgressSink:
                             [B("Save as job", callback_data=f"report:save:{run_id}")],
                             [B("Main menu", callback_data="menu:main")],
                             [B("Close", callback_data="menu:close")],
-                        ]) if pending.next_message == 0 else None,
+                        ], style_scope=f"report:{run_id}:{pending.next_message}") if pending.next_message == 0 else None,
                     )
                     if not message:
                         break

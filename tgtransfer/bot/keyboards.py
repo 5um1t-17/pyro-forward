@@ -2,8 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from tgtransfer.bot.icons import button as B
-from pyrogram.types import InlineKeyboardMarkup as M
+from tgtransfer.bot.icons import button as B, markup as M
 
 from tgtransfer.transfer.captions import quick_caption_flags
 
@@ -118,7 +117,7 @@ def task_card_keyboard(
                 B("Resume all", callback_data="pg:resume_all"),
             ]
         )
-    return M(rows)
+    return M(rows, style_scope=f"transfer:{run_id}")
 
 
 def no_tasks_keyboard() -> M:
