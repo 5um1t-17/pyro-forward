@@ -12,6 +12,7 @@ from pyrogram.types import BotCommand, BotCommandScopeChat
 from tgtransfer.bot.access import AccessControl
 from tgtransfer.bot.handlers import ADMIN_COMMANDS, USER_COMMANDS, BotHandlers
 from tgtransfer.bot.progress import ProgressSink
+from tgtransfer.bot.rich_messages import TelegramRichMessages
 from tgtransfer.bot.saved_progress import SavedProgressSink, TransferProgressRouter
 from tgtransfer.bot.sender import SafeBotSender
 from tgtransfer.bot.state import ConversationManager
@@ -73,6 +74,7 @@ class Application:
         self._stopping = False
         self._recovery_errors: list[str] = []
         self._media_echo = None
+        self._rich_messages: TelegramRichMessages | None = None
 
     async def run(self) -> None:
         self._lock.acquire()
@@ -107,7 +109,9 @@ class Application:
             bot_token=settings.bot_token,
             workers=8,
         )
-        sender = SafeBotSender(self._bot, repos)
+        self._rich_messages = TelegramRichMessages(settings.bot_token)
+        await self._rich_messages.prepare()
+        sender = SafeBotSender(self._bot, repos, rich_messages=self._rich_messages)
         await sender.recover_cooldown()
         conversations = ConversationManager()
         progress = ProgressSink(
@@ -168,6 +172,13 @@ class Application:
         self._conversations = conversations
 
         await self._bot.start()
+        if self._rich_messages.enabled:
+            self._tasks.append(
+                asyncio.create_task(
+                    self._rich_messages.poll_callbacks(handlers.on_callback, self.stop_event),
+                    name="rich-message-callback-poller",
+                )
+            )
         me = self._bot.me
         log.info(
             "bot connected",
@@ -315,6 +326,11 @@ class Application:
                     await self._bot.stop()
             except Exception:
                 pass
+        if self._rich_messages:
+            try:
+                await self._rich_messages.close()
+            except Exception:
+                log.exception("shutdown failed for Rich Message transport")
         if self._db:
             await self._db.close()
         log.info("shutdown complete")
