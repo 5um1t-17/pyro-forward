@@ -9,10 +9,9 @@ from tgtransfer.transfer.captions import quick_caption_flags
 
 def main_menu(is_admin: bool = False) -> M:
     rows = [
-        [B("⇄ New transfer", callback_data="wiz:start")],
-        [B("Accounts", callback_data="menu:accounts"), B("Saved jobs", callback_data="menu:jobs")],
-        [B("Settings", callback_data="menu:settings"), B("Statistics", callback_data="menu:stats")],
-        [B("Help", callback_data="menu:help")],
+        [B("⇄ New transfer", callback_data="wiz:start"), B("Accounts", callback_data="menu:accounts")],
+        [B("Saved jobs", callback_data="menu:jobs"), B("Settings", callback_data="menu:settings")],
+        [B("Statistics", callback_data="menu:stats"), B("Help", callback_data="menu:help")],
     ]
     if is_admin:
         rows.append([B("Admin tools", callback_data="menu:admin")])
@@ -59,10 +58,10 @@ def accounts_keyboard(accounts: list[dict], active_id: str | None, page: int, pa
         rows.append(
             [
                 B("Prev", callback_data=f"acct:page:{max(0, page - 1)}"),
-                B(f"{page + 1}/{pages}", callback_data="acct:noop"),
                 B("Next", callback_data=f"acct:page:{min(pages - 1, page + 1)}"),
             ]
         )
+        rows.append([B(f"Page {page + 1} of {pages}", callback_data="acct:noop")])
     rows.append([B("Main menu", callback_data="menu:main")])
     return M(rows)
 
@@ -70,8 +69,12 @@ def accounts_keyboard(accounts: list[dict], active_id: str | None, page: int, pa
 def account_actions(account_id: str, is_active: bool) -> M:
     rows = []
     if not is_active:
-        rows.append([B("Make active", callback_data=f"acct:switch:{account_id}")])
-    rows.append([B("Delete", callback_data=f"acct:delete:{account_id}")])
+        rows.append([
+            B("Make active", callback_data=f"acct:switch:{account_id}"),
+            B("Delete", callback_data=f"acct:delete:{account_id}"),
+        ])
+    else:
+        rows.append([B("Delete", callback_data=f"acct:delete:{account_id}")])
     rows.append([B("Back", callback_data="menu:accounts"), B("Main menu", callback_data="menu:main")])
     return M(rows)
 
@@ -79,8 +82,10 @@ def account_actions(account_id: str, is_active: bool) -> M:
 def confirm_delete_account(account_id: str) -> M:
     return M(
         [
-            [B("Yes, remove account", callback_data=f"acct:delete_yes:{account_id}")],
-            [B("Cancel", callback_data=f"acct:view:{account_id}")],
+            [
+                B("Yes, remove account", callback_data=f"acct:delete_yes:{account_id}"),
+                B("Cancel", callback_data=f"acct:view:{account_id}"),
+            ],
         ]
     )
 
@@ -98,10 +103,10 @@ def task_card_keyboard(
         rows.append(
             [
                 B("Previous", callback_data="pg:prev"),
-                B(f"{index + 1}/{total}", callback_data="pg:noop"),
                 B("Next", callback_data="pg:next"),
             ]
         )
+        rows.append([B(f"Message {index + 1} of {total}", callback_data="pg:noop")])
     rows.append(
         [
             B("Resume" if paused else "Pause", callback_data=f"pg:{'resume' if paused else 'pause'}:{run_id}"),
@@ -138,8 +143,10 @@ def job_actions(job_id: str, enabled: bool) -> M:
 def confirm_delete_job(job_id: str) -> M:
     return M(
         [
-            [B("Yes, delete job", callback_data=f"job:delete_yes:{job_id}")],
-            [B("Cancel", callback_data=f"job:view:{job_id}")],
+            [
+                B("Yes, delete job", callback_data=f"job:delete_yes:{job_id}"),
+                B("Cancel", callback_data=f"job:view:{job_id}"),
+            ],
         ]
     )
 
@@ -150,16 +157,17 @@ def settings_keyboard(settings: dict, defaults: Any) -> M:
     retry = settings.get("retry_count")
     retry = defaults.default_retry_count if retry is None else int(retry)
     caption_set = bool(settings.get("custom_caption"))
-    return M([
-        [B(f"Delay: {delay:g}s", callback_data="set:delay")],
-        [B(f"Retry: {'Unlimited' if retry == 0 else retry}", callback_data="set:retry")],
-        [B("Custom caption: " + ("Edit" if caption_set else "Set"), callback_data="set:caption")],
-        [B("Batch / DW settings", callback_data="set:quick_settings")],
-        *([[B("Clear saved caption", callback_data="set:caption_clear")]] if caption_set else []),
-        [B("Task history", callback_data="set:history:0")],
-        [B("Timezone", callback_data="set:timezone")],
+    rows = [
+        [B(f"Delay: {delay:g}s", callback_data="set:delay"), B(f"Retry: {'Unlimited' if retry == 0 else retry}", callback_data="set:retry")],
+        [B("Custom caption: " + ("Edit" if caption_set else "Set"), callback_data="set:caption"), B("Batch / DW settings", callback_data="set:quick_settings")],
+    ]
+    if caption_set:
+        rows.append([B("Clear saved caption", callback_data="set:caption_clear")])
+    rows.extend([
+        [B("Task history", callback_data="set:history:0"), B("Timezone", callback_data="set:timezone")],
         [B("Main menu", callback_data="menu:main")],
     ])
+    return M(rows)
 
 
 def quick_settings_keyboard(settings: dict) -> M:
@@ -175,15 +183,19 @@ def quick_settings_keyboard(settings: dict) -> M:
         ("custom", "Use saved caption", saved),
     ]
     return M([
-        *[[B(f"{label}: {'On' if enabled else 'Off'}",
-             callback_data=f"set:quick_settings:{field}:{int(not enabled)}")]
-          for field, label, enabled in switches],
-        *[[
-            B(
-                f"{'✓ ' if mode == thumbnail_mode else ''}{label}",
-                callback_data=f"set:quick_settings:thumbnail:{mode}",
-            )
-        ] for mode, label in thumbnail_choices],
+        [B(f"{label}: {'On' if enabled else 'Off'}",
+           callback_data=f"set:quick_settings:{field}:{int(not enabled)}")
+         for field, label, enabled in switches],
+        *[
+            [
+                B(
+                    f"{'✓ ' if mode == thumbnail_mode else ''}{label}",
+                    callback_data=f"set:quick_settings:thumbnail:{mode}",
+                )
+                for mode, label in thumbnail_choices[start:start + 2]
+            ]
+            for start in range(0, len(thumbnail_choices), 2)
+        ],
         [B("Back to settings", callback_data="menu:settings")],
     ])
 
@@ -191,10 +203,8 @@ def quick_settings_keyboard(settings: dict) -> M:
 def admin_keyboard() -> M:
     return M(
         [
-            [B("Authorized users", callback_data="menu:users")],
-            [B("Authorize user", callback_data="menu:authorize")],
-            [B("Revoke access", callback_data="menu:revoke")],
-            [B("Main menu", callback_data="menu:main")],
+            [B("Authorized users", callback_data="menu:users"), B("Authorize user", callback_data="menu:authorize")],
+            [B("Revoke access", callback_data="menu:revoke"), B("Main menu", callback_data="menu:main")],
         ]
     )
 
@@ -222,9 +232,9 @@ def jobs_list_buttons(jobs: list[dict], page: int, pages: int) -> list[list]:
         rows.append(
             [
                 B("Prev", callback_data=f"job:page:{max(0, page - 1)}"),
-                B(f"{page + 1}/{pages}", callback_data="job:noop"),
                 B("Next", callback_data=f"job:page:{min(pages - 1, page + 1)}"),
             ]
         )
+        rows.append([B(f"Page {page + 1} of {pages}", callback_data="job:noop")])
     rows.append([B("Main menu", callback_data="menu:main")])
     return rows
