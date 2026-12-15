@@ -81,7 +81,10 @@ class TelegramRichMessages:
         def append_group(buttons: list[Any]) -> None:
             rendered = []
             for button in buttons:
-                label = html.escape(str(getattr(button, "text", "Button")), quote=False)
+                raw_label = str(getattr(button, "text", "Button")).strip()
+                # Thin spaces add a small visual inset because Rich Message rows
+                # do not expose a separate button-gap setting.
+                label = html.escape(f"\u2009{raw_label}\u2009", quote=False)
                 callback_data = getattr(button, "callback_data", None)
                 url = getattr(button, "url", None)
                 if callback_data is not None:
@@ -100,7 +103,7 @@ class TelegramRichMessages:
                 )
             if rendered:
                 keyboard_rows.append(
-                    '<tg-button-row align="center">' + "".join(rendered) + "</tg-button-row>"
+                    '<tg-button-row align="center">' + " ".join(rendered) + "</tg-button-row>"
                 )
 
         pending: list[Any] = []
