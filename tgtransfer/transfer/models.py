@@ -870,36 +870,41 @@ def final_report(snapshot: TaskSnapshot) -> str | list[str]:
     ]
     if snapshot.error:
         lines += ["", f"<b>Error:</b> {html_escape(snapshot.error)}"]
-    if skipped_items:
-        lines += ["", "<b>Skipped items:</b>"]
-        for item in skipped_items[:10]:
-            lines.append(
-                f'• <a href="{html_escape(item.link)}">message {item.message_id}</a>: '
-                f"{html_escape(item.reason)}"
-            )
-        if len(skipped_items) > 10:
-            lines.append(f"…and {len(skipped_items) - 10} more skipped items")
     if snapshot.skipped_list_truncated:
-        lines.append("Some skipped items were omitted from the report; failed-item links are retained.")
+        lines.append("Older skipped items from before this update may be unavailable.")
 
     report_header = "\n".join(lines)
-    if not failed_items:
+    if not skipped_items and not failed_items:
         return report_header
 
     max_message_units = 3500
     reports = []
-    current = f"{report_header}\n\n<b>Failed messages ({len(failed_items)}):</b>"
-    for item in failed_items:
-        destination = f" · to {html_escape(item.destination)}" if item.destination else ""
-        reason = html_escape(item.reason[:500])
-        line = (
-            f'• <a href="{html_escape(item.link)}">message {item.message_id}</a>'
-            f"{destination}: {reason}"
-        )
-        separator = "\n"
-        if len((current + separator + line).encode("utf-16-le")) // 2 > max_message_units and current != report_header:
+    current = report_header
+    for heading, items in (
+        (f"Skipped messages ({len(skipped_items)}):", skipped_items),
+        (f"Failed messages ({len(failed_items)}):", failed_items),
+    ):
+        if not items:
+            continue
+        section_header = f"<b>{heading}</b>"
+        addition = f"\n\n{section_header}"
+        if len((current + addition).encode("utf-16-le")) // 2 > max_message_units:
             reports.append(current)
-            current = "<b>Failed messages (continued):</b>"
-        current += separator + line
-    reports.append(current)
+            current = section_header
+        else:
+            current += addition
+        for item in items:
+            destination = f" · to {html_escape(item.destination)}" if item.destination else ""
+            reason = html_escape(item.reason[:300])
+            line = (
+                f'• <a href="{html_escape(item.link)}">message {item.message_id}</a>'
+                f"{destination}: {reason}"
+            )
+            addition = "\n" + line
+            if len((current + addition).encode("utf-16-le")) // 2 > max_message_units:
+                reports.append(current)
+                current = f"<b>{heading} continued</b>"
+            current += addition
+    if current:
+        reports.append(current)
     return reports

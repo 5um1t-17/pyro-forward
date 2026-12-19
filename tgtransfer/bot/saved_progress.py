@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from html import escape
 
 from tgtransfer.bot.icons import button as B, markup as M
@@ -17,8 +18,7 @@ log = logging.getLogger("tgtransfer.bot.saved_progress")
 
 def compact_card(
     snapshot: TaskSnapshot,
-    parallel_items: list[dict] | None = None,
-    selected_message_id: int | None = None,
+    album_count: int = 1,
 ) -> tuple[str, str]:
     is_batch = snapshot.workflow == "batch"
     destination = html_escape(", ".join(snapshot.destinations) or "Saved Messages")
@@ -36,6 +36,7 @@ def compact_card(
         else:
             label = "No transferable messages found"
         lines.extend([f"<b>{label}</b>", ""])
+        lines.append(f"Elapsed: <b>{format_duration(snapshot.elapsed_seconds)}</b>")
         if is_batch:
             lines.append(f"✉ Successfully processed <b>{snapshot.completed}</b> messages.")
             lines.append(f"Messages: {processed} / {snapshot.total}")
@@ -46,6 +47,8 @@ def compact_card(
                 lines.append(f"▣ Destination: <b>{destination}</b>")
         if snapshot.skipped or snapshot.failed:
             lines.append(f"Skipped: {snapshot.skipped} · Failed: {snapshot.failed}")
+            if is_batch:
+                lines.append("Full skipped and failed message list follows below.")
         if snapshot.filtered:
             lines.append(f"Unavailable/filtered: {snapshot.filtered}")
         reason = snapshot.error or (snapshot.skipped_items[-1].reason if (snapshot.failed or snapshot.skipped) and snapshot.skipped_items else None)
@@ -58,73 +61,44 @@ def compact_card(
         lines.append(f"<b>Filename:</b> <code>{html_escape(snapshot.current_file_name[:200])}</code>")
     current_id = snapshot.current_message_id or snapshot.range_start_id
     link = snapshot.current_link or (message_link(snapshot.source_chat_id, current_id) if current_id else None)
-    if link:
+    if link and not is_batch:
         lines.append(f'<b>Link:</b> <a href="{escape(link, quote=True)}">{html_escape(link)}</a>')
     if is_batch:
-        lines.append(f"Messages: {processed} / {snapshot.total} · To: {destination}")
-        if parallel_items:
-            selected_index = next(
-                (index for index, item in enumerate(parallel_items)
-                 if item["message"].message_id == selected_message_id),
-                0,
-            )
-            item = parallel_items[selected_index]
-            message = item["message"]
-            item_status = item["status"]
-            if item_status == "waiting":
-                item_label = "Waiting for a download slot"
-            elif item_status == "starting":
-                item_label = "Starting download"
-            elif item_status == "ready":
-                item_label = "Ready for its turn"
-            elif item_status == "failed":
-                item_label = "Download failed"
-            elif item_status == "uploading":
-                item_label = "Uploading"
-            elif item_status == "downloading":
-                item_label = "Downloading"
-            else:
-                item_label = item_status.replace("_", " ").title()
-            item_total = item["total"] or message.file_size
-            is_current = message.message_id == snapshot.current_message_id
-            current_status = (snapshot.item_status or "").casefold() if is_current else item_status
-            download_total = (snapshot.download_total or item_total) if is_current else item_total
-            download_current = snapshot.download_current if is_current else item["current"]
-            if item_status == "ready" or current_status.startswith(("downloaded", "uploaded", "transferred")):
+        now = datetime.now(timezone.utc)
+        elapsed = snapshot.elapsed_seconds
+        if snapshot.started_at and not snapshot.status.terminal:
+            elapsed = max(elapsed, (now - snapshot.started_at).total_seconds())
+        lines.append(f"Messages: {processed} / {snapshot.total} · Elapsed: {format_duration(elapsed)}")
+        lines.append(f"To: {destination}")
+        if snapshot.current_message_id is not None:
+            current_status = (snapshot.item_status or "").casefold()
+            item_name = snapshot.current_file_name or f"{snapshot.current_kind or 'message'} · {snapshot.current_message_id}"
+            item_link = snapshot.current_link or message_link(snapshot.source_chat_id, snapshot.current_message_id)
+            is_album = album_count > 1
+            title = f"Album · {album_count} files" if is_album else "Current message"
+            download_total = snapshot.download_total
+            download_current = min(snapshot.download_current, download_total) if download_total else snapshot.download_current
+            if current_status.startswith(("downloaded", "upload", "uploaded", "transferred")):
                 download_current = download_total
-            download_current = min(download_current, download_total) if download_total else download_current
             download_percent = max(0, min(100, download_current * 100 / download_total)) if download_total else 0
-            upload_total = (snapshot.upload_total or message.file_size) if is_current else message.file_size
-            upload_current = snapshot.upload_current if is_current else 0
-            sent = is_current and current_status in {"uploaded", "transferred", "sent"}
-            uploading = is_current and current_status.startswith("upload") and not sent
+            upload_total = snapshot.upload_total
+            upload_current = min(snapshot.upload_current, upload_total) if upload_total else snapshot.upload_current
+            sent = current_status in {"uploaded", "transferred", "sent"}
+            uploading = current_status.startswith("upload") and not sent
             if sent:
                 upload_current = upload_total
-            upload_current = min(upload_current, upload_total) if upload_total else upload_current
             upload_percent = max(0, min(100, upload_current * 100 / upload_total)) if upload_total else 0
-            item_name = message.file_name or f"{getattr(message.kind, 'value', 'media')} · message {message.message_id}"
-            item_link = message.link or message_link(snapshot.source_chat_id, message.message_id)
-            visible_status = "Message sent" if sent else ("Uploading" if uploading else item_label)
-            upload_note = (
-                "✅ Message sent" if sent else
-                "Uploading now" if uploading else
-                "Not sent · download failed" if item_status == "failed" else
-                "Not sent · skipped" if item_status in {"skipped", "cancelled"} else
-                "Upload starts when this message reaches its turn"
-            )
+            item_state = "Message sent" if sent else "Uploading" if uploading else (snapshot.item_status or "Preparing")
             lines.extend([
                 "",
-                f"<b>Parallel message {selected_index + 1}/{len(parallel_items)}</b>",
+                f"<b>{title}</b>",
                 f"File: <code>{html_escape(item_name[:160])}</code>",
-                f"Message: <a href=\"{escape(item_link, quote=True)}\">{message.message_id}</a> · {visible_status}",
+                f"Message: <a href=\"{escape(item_link, quote=True)}\">{snapshot.current_message_id}</a> · {html_escape(item_state[:100])}",
                 f"↓ Download · {download_percent:.1f}%",
                 f"<code>{progress_bar(download_current, download_total, 12)}</code> · {format_bytes(download_current)} / {format_bytes(download_total)}",
                 f"↑ Upload · {upload_percent:.1f}%",
                 f"<code>{progress_bar(upload_current, upload_total, 12)}</code> · {format_bytes(upload_current)} / {format_bytes(upload_total)}",
             ])
-            lines.append(upload_note)
-            if item.get("error"):
-                lines.append(f"<i>{html_escape(item['error'][:160])}</i>")
     status = (snapshot.item_status or "").casefold()
     if snapshot.paused:
         lines.extend(["", "Paused"])
@@ -135,6 +109,8 @@ def compact_card(
     if "floodwait" in status or "cooldown" in status or "reconnect" in status:
         lines.extend(["", html_escape(snapshot.item_status[:200])])
         return "waiting", "\n".join(lines)
+    if is_batch:
+        return "active", "\n".join(lines)
     if status.startswith("downloading"):
         stage, current, total, speed = "Downloading", snapshot.download_current, snapshot.download_total, snapshot.download_speed_bps
         elapsed = snapshot.download_elapsed_seconds
@@ -280,9 +256,8 @@ class SavedProgressSink:
             if card.needs_persist:
                 await self._remember(card)
             runtime = self.engine.get_runtime(card.snapshot.run_id) if self.engine else None
-            parallel_items = self.engine.parallel_download_items(runtime) if runtime else []
-            selected_id = runtime.selected_download_message_id if runtime else None
-            stage, text = compact_card(card.snapshot, parallel_items, selected_id)
+            album_count = runtime.current_album_count if runtime else 1
+            stage, text = compact_card(card.snapshot, album_count)
             if card.text == text:
                 return
             if card.last_edit and time.monotonic() - card.last_edit < self.interval:
@@ -325,9 +300,8 @@ class SavedProgressSink:
                     await self.sender.delete_message(chat_id, old_id)
             card.text, card.stage, card.last_edit = text, stage, time.monotonic()
             runtime = self.engine.get_runtime(card.snapshot.run_id) if self.engine else None
-            latest_items = self.engine.parallel_download_items(runtime) if runtime else []
-            latest_selected = runtime.selected_download_message_id if runtime else None
-            if compact_card(card.snapshot, latest_items, latest_selected)[1] != text:
+            latest_album_count = runtime.current_album_count if runtime else 1
+            if compact_card(card.snapshot, latest_album_count)[1] != text:
                 self._schedule(card)
 
     def _schedule(self, card: _Card) -> None:
@@ -371,9 +345,7 @@ class TransferProgressRouter:
     async def final(self, snapshot, report):
         sink = self._sink(snapshot)
         await sink.final(snapshot, report)
-        if sink is self.saved and (
-            snapshot.failed or any(item.reason.startswith("Failed:") for item in snapshot.skipped_items)
-        ):
+        if sink is self.saved and (snapshot.skipped or snapshot.failed or snapshot.skipped_items):
             await self.standard.send_report(snapshot, report)
 
     async def refresh(self, snapshot):

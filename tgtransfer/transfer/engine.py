@@ -98,6 +98,7 @@ class TaskRuntime:
     worker_total: int = 0
     current_link: str | None = None
     current_message: MessageRef | None = None
+    current_album_count: int = 1
     item_status: str = "queued"
     download_current: int = 0
     download_total: int = 0
@@ -580,8 +581,13 @@ class TransferEngine:
                         await self._record_skipped(runtime, unit, "Skipped by user")
                         continue
                     runtime.current_message = unit[0]
+                    runtime.current_album_count = len(unit) if unit[0].media_group_id else 1
                     runtime.current_link = unit[0].link
                     runtime.run.current_message_id = unit[0].message_id
+                    runtime.download_current = runtime.download_total = 0
+                    runtime.upload_current = runtime.upload_total = 0
+                    runtime.download_speed_bps = runtime.upload_speed_bps = 0.0
+                    runtime.download_elapsed_seconds = runtime.upload_elapsed_seconds = 0.0
                     runtime.item_status = "Fetching"
                     runtime.stage_progress = 0.0
                     await self._emit(runtime)
@@ -1696,9 +1702,6 @@ class TransferEngine:
         reason: str,
         destination: str | None = None,
     ) -> None:
-        if len(runtime.run.skipped_items) >= 100 and not reason.startswith("Failed:"):
-            runtime.run.skipped_list_truncated = True
-            return
         runtime.run.skipped_items.append(
             {
                 "message_id": message.message_id,
@@ -1967,8 +1970,15 @@ class TransferEngine:
             items = self.parallel_download_items(runtime)
             selected_id = runtime.selected_download_message_id
             available_ids = {item["message"].message_id for item in items}
-            target_id = selected_id if selected_id in available_ids else (
-                runtime.current_message.message_id if runtime.current_message else None
+            current_id = runtime.current_message.message_id if runtime.current_message else None
+            current_status = (runtime.item_status or "").casefold()
+            current_is_active = bool(
+                current_id is not None
+                and current_status.startswith(("fetch", "transf", "download", "upload"))
+            )
+            target_id = (
+                current_id if current_is_active else
+                selected_id if selected_id in available_ids else current_id
             )
             if target_id is not None:
                 current_id = runtime.current_message.message_id if runtime.current_message else None
